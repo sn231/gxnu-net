@@ -174,18 +174,77 @@ class ControllerTests(unittest.TestCase):
             self.assertIsNone(window._settings_host.page)
             window.close()
 
+    def test_small_window_does_not_compress_information_labels(self):
+        from PySide6.QtGui import QFont
+        from PySide6.QtWidgets import QLabel, QScrollArea
+        window = MainWindow(self.controller)
+        window.resize(880, 640)
+        for label in window.home_page.findChildren(QLabel):
+            font = QFont(label.font())
+            font.setPointSizeF(font.pointSizeF() * 1.5)
+            label.setFont(font)
+        window.show()
+        self.app.processEvents()
+        page = window.home_page
+        scroll = page.findChild(QScrollArea)
+        self.assertIsNotNone(scroll)
+        self.assertGreater(scroll.verticalScrollBar().maximum(), 0)
+        for value in page.info_labels.values():
+            with self.subTest(text=value.text()):
+                self.assertGreaterEqual(value.height(), value.fontMetrics().height())
+                field = value.parentWidget()
+                labels = field.findChildren(QLabel)
+                self.assertEqual(len(labels), 2)
+                self.assertLess(labels[0].geometry().bottom(), labels[1].geometry().top())
+        window.close()
+
+    def test_window_application_and_tray_icons_use_the_same_state_color(self):
+        from PySide6.QtWidgets import QSystemTrayIcon
+        window = MainWindow(self.controller)
+        tray = QSystemTrayIcon()
+        window.set_tray(tray)
+        for state, color in (("online", "#2ecc71"), ("offline", "#e74c3c"),
+                             ("unknown", "#95a5a6"), ("paused", "#f39c12")):
+            with self.subTest(state=state):
+                self.controller._emit(state, "simulated state")
+                for icon in (window.windowIcon(), self.app.windowIcon(), tray.icon()):
+                    self.assertEqual(icon.pixmap(64, 64).toImage().pixelColor(12, 32).name(), color)
+        window.set_tray(None)
+        window.close()
+
+    def test_current_run_logs_do_not_display_previous_countdown(self):
+        self.controller.shutdown()
+        log_path = Path(self.tmp.name) / "gxnu-net.log"
+        history = "2026-12-22 17:43:45 WARNING 触发保护，182 秒后才允许再次登录\n"
+        log_path.write_text(history, encoding="utf-8")
+        self.controller = Controller(self.path)
+        window = MainWindow(self.controller)
+        window.home_page.refresh_log()
+        self.assertNotIn("182 秒", window.home_page.log_view.toPlainText())
+        self.assertIn("本次运行开始", window.home_page.log_view.toPlainText())
+        self.controller.log.warning("本次测试告警")
+        window.home_page.refresh_log()
+        self.assertIn("本次测试告警", window.home_page.log_view.toPlainText())
+        self.assertIn(history, log_path.read_text(encoding="utf-8"))
+        window.close()
+
 
 class InstanceTests(unittest.TestCase):
     @unittest.skipUnless(sys.platform == "win32", "Windows activation event")
     def test_activation_request_survives_until_window_polls(self):
         from gxnu_net import single_instance
-        self.assertTrue(single_instance.begin())
-        try:
-            self.assertTrue(single_instance.request_activation())
-            self.assertTrue(single_instance.pending_activation())
-            self.assertFalse(single_instance.pending_activation())
-        finally:
-            single_instance.end()
+        import uuid
+        identity = uuid.uuid4().hex
+        acquire = single_instance.acquire
+        with patch.object(single_instance, "acquire", side_effect=lambda: acquire("GxnuNetTest_" + identity)), \
+             patch.object(single_instance, "_EVENT_NAME", "GxnuNetActivateTest_" + identity):
+            self.assertTrue(single_instance.begin())
+            try:
+                self.assertTrue(single_instance.request_activation())
+                self.assertTrue(single_instance.pending_activation())
+                self.assertFalse(single_instance.pending_activation())
+            finally:
+                single_instance.end()
 
 
 if __name__ == "__main__":

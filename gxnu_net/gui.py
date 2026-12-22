@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QLayout,
     QMenu,
     QMessageBox,
     QPlainTextEdit,
@@ -90,6 +91,7 @@ def _section(title: str, parent=None) -> SimpleCardWidget:
     card = SimpleCardWidget(parent)
     card.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
     card._layout = QVBoxLayout(card)
+    card._layout.setSizeConstraint(QLayout.SizeConstraint.SetMinimumSize)
     card._layout.setContentsMargins(22, 18, 22, 18)
     card._layout.setSpacing(12)
     card._layout.addWidget(SubtitleLabel(title, card))
@@ -108,6 +110,7 @@ def _scroll_page(page: QWidget) -> QVBoxLayout:
     content.setObjectName(page.objectName() + "Content")
     content.setStyleSheet("background: transparent;")
     layout = QVBoxLayout(content)
+    layout.setSizeConstraint(QLayout.SizeConstraint.SetMinimumSize)
     layout.setContentsMargins(30, 24, 30, 24)
     layout.setSpacing(14)
     scroll.setWidget(content)
@@ -127,6 +130,12 @@ class Controller(QObject):
         super().__init__()
         self.config_path = config_path
         self.settings = load(config_path)
+        self.session_started_at = time.strftime("%H:%M:%S")
+        self.session_log_path = os.path.abspath(self.settings.log_file or "gxnu-net.log")
+        try:
+            self.session_log_offset = os.path.getsize(self.session_log_path)
+        except OSError:
+            self.session_log_offset = 0
         self.log = setup_logging(
             level=self.settings.log_level,
             log_file=self.settings.log_file,
@@ -134,6 +143,8 @@ class Controller(QObject):
             backup_count=self.settings.backup_count,
             quiet=True,
         )
+        from . import __version__
+        self.log.info("本次运行开始 · gxnu-net %s", __version__)
         self._client: Optional[DrcomClient] = None
         self._watchdog: Optional[Watchdog] = None
         self._runtime_error = ""
@@ -207,6 +218,8 @@ class Controller(QObject):
 
     # ------------------------------------------------------------------ #
     def _emit(self, state: str, message: str) -> None:
+        if state != self.state and state == "online":
+            self.log.info("连接状态确认在线：%s", message)
         self.state = state
         self.message = message
         self.statusChanged.emit(state, message)
@@ -426,15 +439,14 @@ class HomePage(QWidget):
         super().__init__(parent)
         self.controller = controller
         self.setObjectName("homePage")
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(30, 24, 30, 24)
-        layout.setSpacing(14)
+        layout = _scroll_page(self)
 
         layout.addWidget(TitleLabel("校园网守护", self))
         layout.addWidget(CaptionLabel("广西师范大学 · Dr.COM 自动认证与掉线重连", self))
 
         status_card = SimpleCardWidget(self)
         status_layout = QHBoxLayout(status_card)
+        status_layout.setSizeConstraint(QLayout.SizeConstraint.SetMinimumSize)
         status_layout.setContentsMargins(24, 20, 24, 20)
         status_layout.setSpacing(18)
         self.status_dot = QLabel("", status_card)
@@ -445,6 +457,8 @@ class HomePage(QWidget):
         self.status_title = SubtitleLabel("检测中…", status_card)
         self.status_message = CaptionLabel("", status_card)
         self.status_account = BodyLabel("", status_card)
+        self.status_message.setWordWrap(True)
+        self.status_account.setWordWrap(True)
         status_text.addWidget(self.status_title)
         status_text.addWidget(self.status_message)
         status_text.addWidget(self.status_account)
@@ -481,21 +495,29 @@ class HomePage(QWidget):
         ]
         for idx, (title, key) in enumerate(fields):
             row, col = divmod(idx, 3)
-            box = QVBoxLayout()
+            field = QWidget(info_card)
+            field.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
+            box = QVBoxLayout(field)
+            box.setContentsMargins(0, 0, 0, 0)
+            box.setSizeConstraint(QLayout.SizeConstraint.SetMinimumSize)
             box.setSpacing(2)
             box.addWidget(CaptionLabel(title, info_card))
             value = BodyLabel("-", info_card)
+            value.setWordWrap(True)
             self.info_labels[key] = value
             box.addWidget(value)
-            grid.addLayout(box, row, col)
+            grid.addWidget(field, row, col, 1, 3 if key == "limit" else 1)
         info_card._layout.addLayout(grid)
         layout.addWidget(info_card)
 
-        log_card = _section("最近日志", self)
+        log_card = _section("本次运行日志", self)
+        self.log_session_label = CaptionLabel(
+            f"本次启动 {controller.session_started_at} · 历史记录请点击「打开日志」", log_card)
+        log_card._layout.addWidget(self.log_session_label)
         self.log_view = QPlainTextEdit(log_card)
         self.log_view.setReadOnly(True)
-        self.log_view.setMaximumHeight(150)
-        self.log_view.setPlaceholderText("日志会显示在这里；点击「打开日志」查看完整文件。")
+        self.log_view.setFixedHeight(140)
+        self.log_view.setPlaceholderText("本次运行暂无日志。历史记录不会显示为本次故障。")
         log_card._layout.addWidget(self.log_view)
         layout.addWidget(log_card)
         layout.addStretch(1)
@@ -541,7 +563,10 @@ class HomePage(QWidget):
                 with open(path, "rb") as fh:
                     fh.seek(0, os.SEEK_END)
                     size = fh.tell()
-                    fh.seek(max(0, size - 4096))
+                    offset = self.controller.session_log_offset if path == self.controller.session_log_path else 0
+                    if size < offset:
+                        offset = 0  # The rotating handler has started a new file.
+                    fh.seek(max(offset, size - 4096))
                     text = fh.read().decode("utf-8", errors="replace")
                 self.log_view.setPlainText(text)
                 self.log_view.verticalScrollBar().setValue(self.log_view.verticalScrollBar().maximum())
@@ -911,8 +936,13 @@ class MainWindow(FluentWindow):
 
     def _on_status_slot(self, state: str, message: str) -> None:
         self.home_page.on_status(state, message)
+        icon = make_tray_icon(state)
+        self.setWindowIcon(icon)
+        app = QApplication.instance()
+        if app is not None:
+            app.setWindowIcon(icon)
         if self._tray is not None:
-            self._tray.setIcon(make_tray_icon(state))
+            self._tray.setIcon(icon)
             self._tray.setToolTip(f"gxnu-net · {_tray_state_text(state)}")
 
     def _on_paused_slot(self, paused: bool) -> None:
