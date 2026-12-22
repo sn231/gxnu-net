@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
+import math
+import re
 import time
 from dataclasses import dataclass
 from typing import Optional
@@ -14,7 +17,7 @@ from .ratelimit import RateLimiter
 class CheckOutcome:
     """一轮检测/重连的结果，供 CLI 与托盘共享。"""
 
-    online: bool
+    online: Optional[bool]
     miss_count: int
     login_attempted: bool = False
     result: Optional[LoginResult] = None
@@ -39,8 +42,11 @@ def probe_http(probe_urls, timeout: float = 8.0) -> bool:
                 urllib.request.ProxyHandler({}),
                 urllib.request.HTTPSHandler(context=ctx),
             )
-            with opener.open(req, timeout=timeout):
-                return True
+            with opener.open(req, timeout=timeout) as response:
+                from urllib.parse import urlsplit
+                # A redirect to the captive portal is not Internet access.
+                if 200 <= response.status < 300 and urlsplit(response.geturl()).hostname == urlsplit(url).hostname:
+                    return True
         except Exception:
             continue
     return False
@@ -88,6 +94,7 @@ class Watchdog:
             max_attempts=3,
             window=300.0,
             state_path=state_path,
+            scope=hashlib.sha256(f"{getattr(client, 'host', '')}|{username}|{isp}".encode()).hexdigest(),
         )
 
         self._miss = 0
@@ -99,16 +106,18 @@ class Watchdog:
         """用外网地址探测。任一可达即认为在线。"""
         return probe_http(self.probe_urls, self.client.timeout)
 
-    def is_online(self) -> bool:
+    def is_online(self) -> Optional[bool]:
         """综合判断是否在线；``last_reason`` 记录本次判定依据。"""
         state = self.client.is_online(self.username)
         if state is not None:
             self.last_reason = "网关判定在线" if state else "网关返回离线"
             return state
         # 网关没回应 -> 用外网探测兜底
-        online = self._probe_http()
-        self.last_reason = "网关无响应，外网可达" if online else "网关无响应，外网也不可达"
-        return online
+        if self._probe_http():
+            self.last_reason = "网关无响应，外网探测可达"
+            return True
+        self.last_reason = "无法确认连接状态：认证网关无有效响应"
+        return None
 
     def next_delay(self) -> float:
         """本轮检测后的等待时间：离线待确认时快速复查，其余按正常间隔。"""
@@ -117,32 +126,43 @@ class Watchdog:
         return self.interval
 
     # ------------------------------------------------------------------ #
-    def try_login(self) -> LoginResult:
+    def try_login(self, manual: bool = False) -> LoginResult:
         """执行一次登录并重置计数。带频率保护与失败冷却。"""
+        if self.limiter.credential_error and not manual:
+            return LoginResult(False, "credentials_required", "账号或密码错误，自动重试已暂停；请修改并保存账号")
         delay = self.limiter.wait_time()
         if delay > 0:
-            msg = f"触发保护，{delay:.0f} 秒后才允许再次登录"
+            if self.limiter.cooldown_kind == "server" and self.limiter.cooldown_remaining() > 0:
+                msg = f"服务器曾返回登录限制，本软件还将等待 {math.ceil(delay)} 秒再试；可立即检测当前连接"
+            else:
+                msg = f"本软件限制登录重试，{math.ceil(delay)} 秒后可再试（不代表账号被服务器封禁）"
             if self.log:
                 self.log.warning(msg)
             return LoginResult(False, "rate_limited", msg)
 
-        self.limiter.acquire()
+        if not self.limiter.acquire():
+            return LoginResult(False, "rate_limited", "本软件正在限制重试，请稍后再试")
         res = self.client.login(self.username, self.password, self.isp)
 
         if res.ok:
             self._miss = 0
+            self.limiter.clear_credential_error()
             return res
 
         # 账号被锁定 / 密码错误：加长冷却，避免继续撞网关风控
         raw = str(res.raw.get("msga") or res.raw.get("msg") or "").lower()
-        if "lock" in raw:
+        if re.search(r"\buser[ _]+lock(?:ed)?\b", raw):
+            duration = re.search(r"(\d+)\s*(?:s(?:ec(?:onds?)?)?\b|秒)", raw)
+            seconds = min(86400, max(1, int(duration.group(1)))) if duration else 300
             if self.log:
-                self.log.error("账号已被网关锁定，暂停登录 10 分钟：%s", res.msg)
-            self.limiter.penalize(600)
-        elif "error2" in raw or "passwd" in raw or "password" in raw:
+                self.log.warning("服务器返回登录限制；本软件等待 %d 秒再试：%s", seconds, res.msg)
+            self.limiter.penalize(seconds, kind="server", reason=res.msg)
+            return LoginResult(False, "server_limited", res.msg, res.raw)
+        elif any(code in raw for code in ("userid error2", "passwd_error", "password error")):
             if self.log:
-                self.log.error("密码错误，请检查 config.ini 中的 password（暂停 5 分钟）")
-            self.limiter.penalize(300)
+                self.log.error("账号或密码错误；暂停自动重试，请修改并保存账号：%s", res.msg)
+            self.limiter.suspend_credentials()
+            return LoginResult(False, "credentials_required", "账号或密码错误，自动重试已暂停；请修改并保存账号", res.raw)
         return res
 
     def check_and_recover(self) -> CheckOutcome:
@@ -151,6 +171,9 @@ class Watchdog:
         CLI 守护循环与托盘监控都调用这个方法，不再各自维护一份阈值/计数逻辑。
         """
         online = self.is_online()
+        if online is None:
+            self._miss = 0
+            return CheckOutcome(None, 0, reason=self.last_reason)
         if online:
             self._miss = 0
             return CheckOutcome(True, 0, reason=self.last_reason)
@@ -189,6 +212,11 @@ class Watchdog:
                     self.log.exception("检测异常：%s", exc)
 
             if outcome is not None:
+                if outcome.online is None:
+                    if self.log:
+                        self.log.warning("连接状态待确认：%s", outcome.reason)
+                    self._sleep(self.next_delay())
+                    continue
                 if outcome.online:
                     if self._was_offline and self.log:
                         self.log.info("网络已恢复在线")

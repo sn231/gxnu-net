@@ -77,16 +77,18 @@ def find_config(explicit: str | None = None, search_dirs: List[str] | None = Non
         return explicit if os.path.isfile(explicit) else None
 
     here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    dirs = search_dirs or [os.getcwd(), here, os.path.dirname(here)]
+    dirs = list(search_dirs) if search_dirs is not None else [os.getcwd(), here, os.path.dirname(here)]
 
     # PyInstaller 打包后：优先读 exe 所在目录（用户会把 config.ini 放旁边）
     if getattr(sys, "frozen", False):
         exe_dir = os.path.dirname(sys.executable)
         dirs.insert(0, exe_dir)
-        # onefile 模式下还会解压到 _MEIPASS，那里可能有随包的模板
+        # Embedded templates are defaults, never a persistent configuration.
         meipass = getattr(sys, "_MEIPASS", None)
         if meipass:
-            dirs.append(meipass)
+            temporary = os.path.normcase(os.path.abspath(meipass))
+            dirs = [d for d in dirs if not os.path.normcase(os.path.abspath(d)).startswith(temporary + os.sep)
+                    and os.path.normcase(os.path.abspath(d)) != temporary]
 
     for d in dirs:
         for name in DEFAULT_CONFIG_NAMES:
@@ -113,6 +115,7 @@ def load(path: str | None = None) -> Settings:
     st = Settings()
 
     if not resolved:
+        st.log_file = os.path.join(os.path.dirname(user_config_path()), st.log_file)
         return st
 
     cp = configparser.ConfigParser(interpolation=None)
@@ -165,7 +168,11 @@ def load(path: str | None = None) -> Settings:
         if theme in ("auto", "light", "dark"):
             st.theme = theme
 
-    st.config_path = resolved
+    st.config_path = resolved if not resolved.lower().endswith(".example") else ""
+    # Keep logs next to the persistent config rather than the launcher's cwd.
+    if st.log_file and not os.path.isabs(st.log_file):
+        directory = os.path.dirname(os.path.abspath(st.config_path or user_config_path()))
+        st.log_file = os.path.join(directory, st.log_file)
     return st
 
 

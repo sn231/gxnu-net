@@ -1,4 +1,7 @@
-pywin32>=306; sys_platform == "win32"
-Pillow>=10
-PySide6>=6.7
-PySide6-Fluent-Widgets>=1.7
+PySide6==6.12.1
+PySide6-Fluent-Widgets==1.11.3
+PySideSix-Frameless-Window==0.8.2
+darkdetect==0.8.0
+# Only the optional legacy Win32 tray needs these; the main GUI does not.
+pywin32==312; sys_platform == "win32"
+Pillow==13.0.0

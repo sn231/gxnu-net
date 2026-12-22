@@ -150,8 +150,8 @@ class DrcomClient:
         try:
             data = json.loads(text)
         except json.JSONDecodeError:
-            return {"result": 0, "msg": f"无法解析响应：{text[:120]}"}
-        return data if isinstance(data, dict) else {"result": 0, "msg": str(data)}
+            return {"_parse_error": True, "msg": "认证服务器返回了无法解析的响应"}
+        return data if isinstance(data, dict) else {"_parse_error": True, "msg": "认证服务器响应格式不正确"}
 
     @staticmethod
     def _callback() -> str:
@@ -190,10 +190,12 @@ class DrcomClient:
             return None
         if "result" not in data:
             return None
-        try:
-            return int(data["result"]) == 1
-        except (TypeError, ValueError):
-            return str(data["result"]) in ("1", "ok")
+        result = str(data["result"]).lower()
+        if result in ("1", "ok"):
+            return True
+        if result == "0":
+            return False
+        return None
 
     def _build_login_params(self, username: str, password: str, isp: str,
                             prefix: str = DEFAULT_PREFIX) -> Dict[str, Any]:
@@ -237,6 +239,8 @@ class DrcomClient:
         except Exception as exc:  # 网络层异常
             return LoginResult(False, "error", f"请求失败：{self._redact(str(exc), password)}")
 
+        if data.get("_parse_error"):
+            return LoginResult(False, "error", str(data["msg"]), data)
         if self._parse_result_ok(data):
             return LoginResult(True, "ok", "登录成功", data)
 
@@ -315,12 +319,12 @@ class DrcomClient:
             "userid error2": "账号或密码错误",
             "passwd_error": "密码错误",
             "password error": "密码错误",
-            "userid error3": "账号已被停用或欠费",
-            "user lock": "账号已被网关锁定，请等待 10 分钟后重试",
+            "userid error3": "认证服务器返回账号状态异常",
+            "user lock": "认证服务器本次返回登录锁定提示",
             "time out": "认证超时，请稍后重试",
-            "limit": "在线设备数已达上限，请先在其它设备下线",
-            "flow": "流量已用尽",
-            "arp": "IP 或 MAC 绑定校验失败",
+            "limit": "认证服务器返回限制提示",
+            "flow": "认证服务器返回流量相关提示",
+            "arp": "认证服务器返回 IP 或 MAC 相关提示",
         }
         low = msg.lower()
         for key, text in table.items():

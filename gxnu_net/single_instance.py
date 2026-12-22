@@ -7,12 +7,17 @@
 
 from __future__ import annotations
 
+import atexit
 import sys
+import time
 
-__all__ = ["acquire", "release"]
+__all__ = ["acquire", "release", "begin", "end", "request_activation", "pending_activation"]
 
 _MUTEX_NAME = r"Local\GxnuNetTray"
 _ERROR_ALREADY_EXISTS = 183
+_EVENT_NAME = r"LocalGxnuNetActivate"
+_app_handle = None
+_activation_handle = None
 
 if sys.platform == "win32":
     import ctypes
@@ -23,6 +28,14 @@ if sys.platform == "win32":
     _kernel32.CreateMutexW.restype = wintypes.HANDLE
     _kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
     _kernel32.CloseHandle.restype = wintypes.BOOL
+    _kernel32.CreateEventW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.BOOL, wintypes.LPCWSTR]
+    _kernel32.CreateEventW.restype = wintypes.HANDLE
+    _kernel32.OpenEventW.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR]
+    _kernel32.OpenEventW.restype = wintypes.HANDLE
+    _kernel32.SetEvent.argtypes = [wintypes.HANDLE]
+    _kernel32.SetEvent.restype = wintypes.BOOL
+    _kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    _kernel32.WaitForSingleObject.restype = wintypes.DWORD
 
 
 def acquire(name: str = _MUTEX_NAME):
@@ -36,7 +49,7 @@ def acquire(name: str = _MUTEX_NAME):
 
     handle = _kernel32.CreateMutexW(None, False, name)
     if not handle:
-        return None
+        raise ctypes.WinError(ctypes.get_last_error())
     if ctypes.get_last_error() == _ERROR_ALREADY_EXISTS:
         _kernel32.CloseHandle(handle)
         return None
@@ -50,3 +63,55 @@ def release(handle) -> None:
             _kernel32.CloseHandle(handle)
         except Exception:
             pass
+
+
+def request_activation(timeout: float = 2.0) -> bool:
+    """Signal the existing process, including while its window is loading."""
+    if sys.platform != "win32":
+        return False
+    deadline = time.monotonic() + timeout
+    while True:
+        handle = _kernel32.OpenEventW(0x0002, False, _EVENT_NAME)
+        if handle:
+            try:
+                return bool(_kernel32.SetEvent(handle))
+            finally:
+                _kernel32.CloseHandle(handle)
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.02)
+
+
+def begin() -> bool:
+    """Claim the GUI instance once, before importing Qt or starting a monitor."""
+    global _app_handle, _activation_handle
+    if _app_handle is not None:
+        return True
+    handle = acquire()
+    if handle is None:
+        request_activation()
+        return False
+    _app_handle = handle
+    if sys.platform == "win32":
+        _activation_handle = _kernel32.CreateEventW(None, False, False, _EVENT_NAME)
+        if not _activation_handle:
+            end()
+            raise OSError("无法创建窗口唤起事件")
+    return True
+
+
+def pending_activation() -> bool:
+    return bool(sys.platform == "win32" and _activation_handle
+                and _kernel32.WaitForSingleObject(_activation_handle, 0) == 0)
+
+
+def end() -> None:
+    global _app_handle, _activation_handle
+    if sys.platform == "win32" and _activation_handle:
+        _kernel32.CloseHandle(_activation_handle)
+    _activation_handle = None
+    release(_app_handle)
+    _app_handle = None
+
+
+atexit.register(end)

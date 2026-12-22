@@ -28,11 +28,16 @@ class RateLimiter:
         max_attempts: int = 3,
         window: float = 300.0,
         state_path: Optional[str] = None,
+        scope: str = "",
     ) -> None:
         self.min_interval = min_interval
         self.max_attempts = max_attempts
         self.window = window
         self.state_path = state_path or ""
+        self.scope = scope
+        self.cooldown_kind = "local"
+        self.cooldown_reason = ""
+        self.credential_error = False
         self._last: float = 0.0
         self._history: list[float] = []
         self._cooldown_until: float = 0.0
@@ -48,12 +53,8 @@ class RateLimiter:
         now = time.time() if now is None else now
         self._prune(now)
 
-        if self._cooldown_until > now:
-            return self._cooldown_until - now
-        if len(self._history) >= self.max_attempts:
-            # 窗口内次数用尽，等到最老的一次滑出窗口
-            return max(0.0, self._history[0] + self.window - now)
-        return max(0.0, self._last + self.min_interval - now)
+        window_delay = self._history[0] + self.window - now if len(self._history) >= self.max_attempts else 0.0
+        return max(0.0, self._cooldown_until - now, window_delay, self._last + self.min_interval - now)
 
     def acquire(self, wait: bool = False) -> bool:
         """尝试获取一次登录许可。
@@ -73,7 +74,7 @@ class RateLimiter:
             return self.acquire(wait=False)
         return False
 
-    def penalize(self, seconds: float) -> None:
+    def penalize(self, seconds: float, kind: str = "local", reason: str = "") -> None:
         """登录失败后额外冷却（例如密码错误时加大间隔）。
 
         冷却期是精确的 ``seconds`` 秒，不会与最小间隔叠加。
@@ -81,6 +82,27 @@ class RateLimiter:
         if seconds <= 0:
             return
         self._cooldown_until = max(self._cooldown_until, time.time() + seconds)
+        self.cooldown_kind = kind
+        self.cooldown_reason = reason
+        self._save()
+
+    def suspend_credentials(self) -> None:
+        self.credential_error = True
+        self._save()
+
+    def clear_credential_error(self) -> None:
+        if self.credential_error:
+            self.credential_error = False
+            self._save()
+
+    def reset_local(self) -> None:
+        """New credentials may be tried once; an explicit server cooldown stays."""
+        self._last = 0.0
+        self._history = []
+        self.credential_error = False
+        if self.cooldown_kind != "server":
+            self._cooldown_until = 0.0
+            self.cooldown_reason = ""
         self._save()
 
     def cooldown_remaining(self, now: Optional[float] = None) -> float:
@@ -96,6 +118,8 @@ class RateLimiter:
                 data = json.load(fh)
             if not isinstance(data, dict):
                 return
+            if self.scope and data.get("scope") != self.scope:
+                return
             last = float(data.get("last", 0.0))
             history = [float(t) for t in data.get("history", []) if isinstance(t, (int, float))]
             cooldown = float(data.get("cooldown_until", 0.0))
@@ -105,6 +129,9 @@ class RateLimiter:
         self._last = last
         self._history = [t for t in history if t > now - self.window]
         self._cooldown_until = cooldown if cooldown > now else 0.0
+        self.cooldown_kind = str(data.get("cooldown_kind", "local"))
+        self.cooldown_reason = str(data.get("cooldown_reason", ""))
+        self.credential_error = bool(data.get("credential_error", False))
 
     def _save(self) -> None:
         if not self.state_path:
@@ -113,10 +140,14 @@ class RateLimiter:
         try:
             os.makedirs(directory, exist_ok=True)
             payload = {
-                "version": 1,
+                "version": 2,
+                "scope": self.scope,
                 "last": self._last,
                 "history": self._history[-max(self.max_attempts, 1):],
                 "cooldown_until": self._cooldown_until,
+                "cooldown_kind": self.cooldown_kind,
+                "cooldown_reason": self.cooldown_reason,
+                "credential_error": self.credential_error,
             }
             fd, tmp = tempfile.mkstemp(prefix=".gxnu-state-", suffix=".tmp", dir=directory, text=True)
             try:

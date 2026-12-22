@@ -161,16 +161,10 @@ def cmd_login(
             print("非交互环境，已跳过。若确需重登，请加 --force")
             return 0
 
-    if limiter is not None:
-        delay = limiter.wait_time()
-        if delay > 0:
-            print(f"登录冷却中：{delay:.0f} 秒后再试（网关有连续失败锁定机制）")
-            return 2
-        if not limiter.acquire():
-            print("登录频率受限，已跳过本次登录")
-            return 2
-
-    res = client.login(st.username, st.password, st.isp)
+    wd = Watchdog(client, st.username, st.password, st.isp, logger=log, state_path=st.state_path)
+    if limiter is not None and not st.state_path:
+        wd.limiter = limiter
+    res = wd.try_login(manual=True)
     if res.ok:
         print("登录成功")
         if log:
@@ -179,7 +173,7 @@ def cmd_login(
     print(f"登录失败：{res.msg}")
     if log:
         log.error("登录失败：%s", res.msg)
-    return 1
+    return 2 if res.status == "rate_limited" else 1
 
 
 def cmd_logout(client: DrcomClient, st: Settings, log) -> int:
@@ -192,7 +186,10 @@ def cmd_once(client: DrcomClient, st: Settings, log) -> int:
     """检测一次，掉线就登录（适合放进计划任务 / cron）。"""
     online = client.is_online(st.username)
     if online is None:
-        online = probe_http(st.probe_urls, client.timeout)
+        if not probe_http(st.probe_urls, client.timeout):
+            print("无法确认连接状态，未自动提交登录")
+            return 2
+        online = True
     if online:
         print("已在线，无需登录")
         return 0
@@ -214,7 +211,7 @@ def cmd_daemon(client: DrcomClient, st: Settings, log) -> int:
         state_path=st.state_path,
     )
     # 启动时先立刻补一次，避免干等一个周期
-    if not wd.is_online():
+    if wd.is_online() is False:
         res = wd.try_login()
         print("登录成功" if res.ok else f"登录失败：{res.msg}")
         if log:
@@ -319,7 +316,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--force", action="store_true", help="与 --login 配合，跳过在线确认直接登录")
     p.add_argument("--logout", action="store_true", help="下线")
     p.add_argument("--daemon", action="store_true", help="后台守护：持续检测并自动重连")
-    p.add_argument("--gui", action="store_true", help="启动 PySide6 + Fluent Widgets 图形界面")
+    p.add_argument("--gui", action="store_true", help="启动轻量 Qt Widgets 图形界面")
+    p.add_argument("--background", action="store_true", help="图形界面启动后直接常驻托盘")
     p.add_argument("--tray", action="store_true", help="启动图形界面并常驻系统托盘（--gui 的兼容别名）")
     p.add_argument(
         "--protect-password",
@@ -343,6 +341,10 @@ def main(argv: Optional[list] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 
+    if args.gui or args.tray:
+        from .single_instance import begin
+        if not begin():
+            return 0
     st = load(args.config)
     if args.interval:
         st.interval = max(5, args.interval)
@@ -362,12 +364,12 @@ def main(argv: Optional[list] = None) -> int:
             from .gui import main as gui_main
         except ImportError as exc:
             print(
-                "图形界面依赖未安装：请执行 pip install PySide6 PySide6-Fluent-Widgets\n"
+                "图形界面依赖未安装：请执行 pip install PySide6-Essentials\n"
                 f"详细信息：{exc}",
                 file=sys.stderr,
             )
             return 1
-        return gui_main(config_path=args.config)
+        return gui_main(argv=["--background"] if args.background else [], config_path=args.config)
 
     # --status 不需要账号密码
     needs_cred = not args.status

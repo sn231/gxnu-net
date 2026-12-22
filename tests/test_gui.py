@@ -8,6 +8,7 @@ from __future__ import annotations
 import os
 import sys
 import tempfile
+from pathlib import Path
 import unittest
 from unittest.mock import patch
 
@@ -16,12 +17,12 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 try:
     from PySide6.QtWidgets import QApplication
-    import qfluentwidgets  # noqa: F401
+    from gxnu_net import qt_widgets  # noqa: F401
 except Exception:  # pragma: no cover - 未安装 GUI 依赖
     QApplication = None  # type: ignore[assignment]
 
 
-@unittest.skipUnless(QApplication is not None, "需要 PySide6 + PySide6-Fluent-Widgets")
+@unittest.skipUnless(QApplication is not None, "需要 PySide6-Essentials")
 class GuiSmokeTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -70,12 +71,12 @@ class GuiSmokeTests(unittest.TestCase):
             self.assertEqual(loaded.password, "gui%pass.")
             self.assertEqual(loaded.isp, "2")
             self.assertTrue(loaded.tls_verify)
-            raw = open(path, encoding="utf-8").read()
+            raw = Path(path).read_text(encoding="utf-8")
             self.assertNotIn("gui%pass.", raw)
             window.close()
             controller.shutdown()
 
-    def test_setup_dialog_uses_fluent_widgets(self):
+    def test_setup_dialog_uses_qt_widgets(self):
         from gxnu_net.config import Settings
         from gxnu_net.setup_gui import ConfigDialog
 

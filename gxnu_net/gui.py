@@ -1,6 +1,6 @@
 """gxnu-net 的 PySide6 + Fluent Widgets 界面。
 
-包含三页主窗口（首页 / 账号 / 设置）、系统托盘与后台守护线程。
+包含三页 Fluent Design 主窗口、系统托盘与后台守护线程。
 界面只负责展示与交互，检测/重连/限流仍复用 ``Watchdog`` 与 ``DrcomClient``。
 """
 
@@ -14,7 +14,7 @@ import webbrowser
 from dataclasses import replace
 from typing import Optional
 
-from PySide6.QtCore import Qt, QObject, QUrl, Signal
+from PySide6.QtCore import Qt, QObject, QTimer, QUrl, Signal
 from PySide6.QtGui import QColor, QDesktopServices, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
@@ -31,7 +31,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from qfluentwidgets import (
+from .qt_widgets import (
     BodyLabel,
     CaptionLabel,
     CheckBox,
@@ -51,6 +51,9 @@ from qfluentwidgets import (
     Theme,
     TitleLabel,
     setTheme,
+    setThemeColor,
+    isDarkTheme,
+    configure_application_font,
 )
 
 from .config import Settings, is_placeholder, load, save_config, user_config_path
@@ -65,6 +68,8 @@ def apply_theme(theme: str) -> None:
     mapping = {"light": Theme.LIGHT, "dark": Theme.DARK, "auto": Theme.AUTO}
     try:
         setTheme(mapping.get(theme, Theme.AUTO))
+        setThemeColor("#0078d4")
+        configure_application_font()
     except Exception:
         pass
 
@@ -101,6 +106,7 @@ def _scroll_page(page: QWidget) -> QVBoxLayout:
     scroll.setStyleSheet("QScrollArea { border: none; background: transparent; }")
     content = QWidget()
     content.setObjectName(page.objectName() + "Content")
+    content.setStyleSheet("background: transparent;")
     layout = QVBoxLayout(content)
     layout.setContentsMargins(30, 24, 30, 24)
     layout.setSpacing(14)
@@ -196,7 +202,7 @@ class Controller(QObject):
         if not path:
             path = user_config_path()
         if path.lower().endswith(".example"):
-            path = os.path.join(os.path.dirname(path), "config.ini")
+            path = user_config_path()
         return path
 
     # ------------------------------------------------------------------ #
@@ -206,15 +212,18 @@ class Controller(QObject):
         self.statusChanged.emit(state, message)
 
     def _emit_outcome(self, outcome) -> None:
+        if outcome.online is None:
+            self._emit("unknown", outcome.reason)
+            return
         if outcome.online:
             if outcome.login_attempted:
-                self._emit("online", f"已重连 · {time.strftime('%H:%M:%S')}")
+                self._emit("unknown", "认证请求成功，等待下一次连接状态确认")
             else:
                 self._emit("online", f"已连接 · {time.strftime('%H:%M:%S')}")
         elif outcome.login_attempted and outcome.result is not None:
             res = outcome.result
             if res.status == "rate_limited":
-                self._emit("offline", f"冷却中 · {res.msg}")
+                self._emit("offline", f"尚未连接 · {res.msg}")
             else:
                 self._emit("offline", f"重连失败：{res.msg}")
         else:
@@ -325,7 +334,9 @@ class Controller(QObject):
                 assert watchdog is not None
                 online = watchdog.is_online()
                 reason = watchdog.last_reason
-            if online:
+            if online is None:
+                self._emit("unknown", reason)
+            elif online:
                 self._emit("online", f"已连接 · {time.strftime('%H:%M:%S')} · {reason}")
             else:
                 self._emit("offline", f"已断开 · {time.strftime('%H:%M:%S')} · {reason}")
@@ -337,11 +348,19 @@ class Controller(QObject):
             with self._net_lock:
                 watchdog = self._watchdog
                 assert watchdog is not None
-                res = watchdog.try_login()
+                online = watchdog.is_online()
+                if online is True:
+                    self._emit("online", "当前已连接，无需重复提交登录")
+                    return
+                res = watchdog.try_login(manual=True)
             if res.ok:
-                self._emit("online", f"重连成功 · {time.strftime('%H:%M:%S')}")
+                self._emit("unknown", "认证请求成功，正在确认连接状态…")
+                with self._net_lock:
+                    confirmed = watchdog.is_online()
+                    reason = watchdog.last_reason
+                self._emit("online" if confirmed is True else "offline" if confirmed is False else "unknown", reason)
             else:
-                self._emit("offline", f"重连失败：{res.msg}")
+                self._emit("offline" if online is False else "unknown", res.msg)
 
         self._run_manual(fn, "重连")
 
@@ -369,8 +388,15 @@ class Controller(QObject):
             raise ValueError(str(exc)) from exc
 
         encrypted = save_config(target, new_settings)
-        self.stop_monitor()
+        changed = any(getattr(self.settings, key) != getattr(new_settings, key)
+                      for key in ("username", "password", "host", "isp"))
         self._generation += 1
+        self.stop_monitor()
+        with self._net_lock:
+            # Reload after the old request finishes so a server cooldown cannot be lost.
+            new_client, new_watchdog = self._make_runtime(new_settings)
+            if changed:
+                new_watchdog.limiter.reset_local()
         self.config_path = target
         self.settings = load(target)
         self._client = new_client
@@ -387,6 +413,9 @@ class Controller(QObject):
     def shutdown(self) -> None:
         self.stop_monitor()
         self._generation += 1
+        for handler in list(self.log.handlers):
+            handler.close()
+            self.log.removeHandler(handler)
 
 
 class HomePage(QWidget):
@@ -447,7 +476,7 @@ class HomePage(QWidget):
         grid.setVerticalSpacing(8)
         self.info_labels = {}
         fields = [
-            ("账号", "account"), ("运营商", "isp"), ("认证网关", "host"), ("TLS 校验", "tls"),
+            ("配置账号", "account"), ("运营商", "isp"), ("认证网关", "host"), ("TLS 校验", "tls"),
             ("检测间隔", "interval"), ("连续离线确认", "threshold"), ("登录保护", "limit"),
         ]
         for idx, (title, key) in enumerate(fields):
@@ -501,8 +530,8 @@ class HomePage(QWidget):
         self.info_labels["tls"].setText("校验证书与主机名" if st.tls_verify else "仅加密（不校验证书）")
         self.info_labels["interval"].setText(f"{st.interval} 秒")
         self.info_labels["threshold"].setText(f"{st.fail_threshold} 次")
-        self.info_labels["limit"].setText("30 秒间隔 / 5 分钟 3 次")
-        self.status_account.setText(f"账号：{st.username or '未填写'} · {isp_name} · {st.host}")
+        self.info_labels["limit"].setText("本软件：30 秒间隔 / 5 分钟 3 次")
+        self.status_account.setText(f"配置账号：{st.username or '未填写'} · {isp_name} · {st.host}")
         self.refresh_log()
 
     def refresh_log(self) -> None:
@@ -521,9 +550,9 @@ class HomePage(QWidget):
 
     def on_status(self, state: str, message: str) -> None:
         titles = {
-            "online": ("已连接", "#2ecc71"),
-            "offline": ("未连接", "#e74c3c"),
-            "unknown": ("检测中", "#95a5a6"),
+            "online": ("认证在线", "#2ecc71"),
+            "offline": ("认证离线", "#e74c3c"),
+            "unknown": ("状态待确认", "#95a5a6"),
             "paused": ("已暂停", "#f39c12"),
             "unconfigured": ("未配置", "#95a5a6"),
             "error": ("配置错误", "#e74c3c"),
@@ -551,7 +580,7 @@ class AccountPage(QWidget):
         self.setObjectName("accountPage")
         layout = _scroll_page(self)
         layout.addWidget(TitleLabel("账号与认证", self))
-        layout.addWidget(CaptionLabel("密码通过 Windows DPAPI 加密保存，config.ini 中只写入密文。", self))
+        layout.addWidget(CaptionLabel("账号保存在本机，密码加密保存。", self))
 
         card = _section("校园网账号", self)
         grid = QGridLayout()
@@ -804,6 +833,27 @@ class SettingsPage(QWidget):
             app.quit()
 
 
+class LazyPage(QWidget):
+    """Instantiate secondary pages when selected, as in the reference template."""
+    def __init__(self, name, factory, parent):
+        super().__init__(parent)
+        self.setObjectName(name)
+        self.factory = factory
+        self.page = None
+        self.content_layout = QVBoxLayout(self)
+        self.content_layout.setContentsMargins(0, 0, 0, 0)
+
+    def ensure(self):
+        if self.page is None:
+            self.page = self.factory()
+            self.content_layout.addWidget(self.page)
+        return self.page
+
+    def showEvent(self, event):
+        self.ensure()
+        super().showEvent(event)
+
+
 class MainWindow(FluentWindow):
     hiddenToTray = Signal()
 
@@ -813,6 +863,7 @@ class MainWindow(FluentWindow):
         self._tray: Optional[QSystemTrayIcon] = None
         self.pause_action = None
         self.setWindowTitle(APP_TITLE)
+        self.setWindowIcon(make_tray_icon("unconfigured"))
         self.resize(1000, 740)
         self.setMinimumSize(880, 640)
         try:
@@ -821,15 +872,16 @@ class MainWindow(FluentWindow):
             pass
 
         self.home_page = HomePage(controller, self)
-        self.account_page = AccountPage(controller, self)
-        self.settings_page = SettingsPage(controller, self)
+        self._account_host = LazyPage("accountPage", lambda: AccountPage(controller, self), self)
+        self._settings_host = LazyPage("settingsPage", lambda: SettingsPage(controller, self), self)
         self.addSubInterface(self.home_page, FIF.HOME, "首页")
-        self.addSubInterface(self.account_page, FIF.PEOPLE, "账号")
-        self.addSubInterface(self.settings_page, FIF.SETTING, "设置", NavigationItemPosition.BOTTOM)
+        self.addSubInterface(self._account_host, FIF.PEOPLE, "账号")
+        self.addSubInterface(self._settings_host, FIF.SETTING, "设置", NavigationItemPosition.BOTTOM)
         self.switchTo(self.home_page)
+        self._apply_template_surface()
         try:
-            self.navigationInterface.setCollapsible(False)
-            self.navigationInterface.setExpandWidth(190)
+            self.navigationInterface.setCollapsible(True)
+            self.navigationInterface.setExpandWidth(170)
             self.navigationInterface.expand(useAni=False)
         except Exception:
             pass
@@ -841,6 +893,21 @@ class MainWindow(FluentWindow):
 
     def set_tray(self, tray: Optional[QSystemTrayIcon]) -> None:
         self._tray = tray
+
+    @property
+    def account_page(self):
+        return self._account_host.ensure()
+
+    @property
+    def settings_page(self):
+        return self._settings_host.ensure()
+
+    def switchTo(self, page):
+        for host in (self._account_host, self._settings_host):
+            if page is host.page:
+                page = host
+                break
+        super().switchTo(page)
 
     def _on_status_slot(self, state: str, message: str) -> None:
         self.home_page.on_status(state, message)
@@ -856,14 +923,31 @@ class MainWindow(FluentWindow):
     def _on_config_changed(self) -> None:
         st = self.controller.settings
         apply_theme(st.theme)
+        self._apply_template_surface()
         self.home_page.update_settings(st)
-        self.account_page.refresh_from_settings()
-        self.settings_page.refresh_from_settings()
+        if self._account_host.page is not None:
+            self._account_host.page.refresh_from_settings()
+        if self._settings_host.page is not None:
+            self._settings_host.page.refresh_from_settings()
 
     def show_and_raise(self) -> None:
         self.showNormal()
         self.raise_()
         self.activateWindow()
+        self.controller.log.debug("已唤起现有主窗口")
+
+    def _apply_template_surface(self) -> None:
+        dark = isDarkTheme()
+        surface = "#202020" if dark else "#f3f3f3"
+        content = "#272727" if dark else "#f9f9f9"
+        border = "#353535" if dark else "#e5e5e5"
+        self.setStyleSheet(
+            f"MainWindow {{ background-color: {surface}; }}"
+            f"#stackedWidget > QWidget {{ background-color: {content}; border: 1px solid {border};"
+            "border-right: none; border-bottom: none; border-top-left-radius: 10px; }"
+            f"QPlainTextEdit {{ background-color: {content}; border: 1px solid {border};"
+            f"border-radius: 5px; color: {'#eeeeee' if dark else '#333333'}; }}"
+        )
 
     def closeEvent(self, event) -> None:  # noqa: N802
         tray = self._tray
@@ -913,6 +997,9 @@ def _tray_state_text(state: str) -> str:
 
 
 def main(argv: Optional[list] = None, config_path: Optional[str] = None) -> int:
+    from .single_instance import begin, end, pending_activation
+    if not begin():
+        return 0
     argv = list(sys.argv[1:] if argv is None else argv)
     if "--chdir" in argv:
         idx = argv.index("--chdir")
@@ -975,12 +1062,23 @@ def main(argv: Optional[list] = None, config_path: Optional[str] = None) -> int:
 
     app.aboutToQuit.connect(controller.shutdown)
     app.aboutToQuit.connect(tray.hide)
-    window.show()
-    controller.start()
+    activation_timer = QTimer(app)
+    activation_timer.setInterval(100)
+    activation_timer.timeout.connect(lambda: window.show_and_raise() if pending_activation() else None)
+    activation_timer.start()
+    if "--background" not in argv or not controller.configured:
+        window.show()
+    QTimer.singleShot(0, controller.start)
     if not controller.configured:
         window.switchTo(window.account_page)
 
-    return app.exec()
+    try:
+        return app.exec()
+    finally:
+        activation_timer.stop()
+        controller.shutdown()
+        tray.hide()
+        end()
 
 
 if __name__ == "__main__":

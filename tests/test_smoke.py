@@ -34,11 +34,11 @@ def test_jsonp_parse() -> None:
         ('dr1001({"result":1,"uid":"2099000001"});', 1),
         ('  dr999({"result":0,"msga":"userid error2"})  ', 0),
         ('dr1({"result":0,"msg":"user lock ... 600 s"});', 0),
-        ("not json at all", 0),
+        ("not json at all", None),
     ]
     for raw, expect in cases:
         data = DrcomClient._parse_jsonp(raw)
-        check(f"解析 result={expect}: {raw[:40]}", int(data.get("result", -1)) == expect)
+        check(f"解析 result={expect}: {raw[:40]}", data.get("result") == expect)
 
 
 def test_login_success_detection() -> None:

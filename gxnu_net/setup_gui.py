@@ -7,7 +7,7 @@ from typing import Optional
 
 from PySide6.QtWidgets import QApplication, QDialog, QFormLayout, QHBoxLayout, QLineEdit, QVBoxLayout
 
-from qfluentwidgets import (
+from .qt_widgets import (
     BodyLabel,
     CaptionLabel,
     CheckBox,

@@ -27,7 +27,7 @@ def _exe_and_args() -> tuple[str, str]:
     # PyInstaller 打包后 sys.executable 才是用户看到的 exe；__file__ 位于
     # 临时解压目录 _MEIPASS，写进自启会随程序退出而失效。
     if getattr(sys, "frozen", False):
-        return sys.executable, ""
+        return sys.executable, "--gui --background"
 
     here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     script = os.path.join(here, "tray.pyw")

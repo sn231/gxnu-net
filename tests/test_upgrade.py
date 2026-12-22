@@ -263,7 +263,7 @@ class AutostartTests(unittest.TestCase):
         with patch.object(autostart.sys, "frozen", True, create=True), patch.object(
             autostart.sys, "executable", r"C:\Apps\gxnu-net.exe"
         ):
-            self.assertEqual(autostart._command(), r'"C:\Apps\gxnu-net.exe"')
+            self.assertEqual(autostart._command(), r'"C:\Apps\gxnu-net.exe" --gui --background')
 
     def test_source_mode_uses_pythonw_and_script(self):
         with tempfile.TemporaryDirectory() as tmp:
