@@ -35,7 +35,7 @@ if not defined PYCMD (
 )
 
 if not defined PYCMD (
-    echo Python not found. Please install Python 3.8 or newer:
+    echo Python not found. Please install Python 3.10 or newer:
     echo https://www.python.org/downloads/
     echo.
     pause

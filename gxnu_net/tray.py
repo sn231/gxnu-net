@@ -12,7 +12,6 @@
 from __future__ import annotations
 
 import os
-import subprocess
 import sys
 import threading
 import time
@@ -31,6 +30,7 @@ from .config import Settings, is_placeholder, load
 from .drcom import ISP_CHOICES, DrcomClient
 from .logging_setup import setup as setup_logging
 from .watchdog import Watchdog
+from .single_instance import acquire as acquire_instance_lock, release as release_instance_lock
 
 APP_NAME = "gxnu-net"
 
@@ -52,7 +52,13 @@ class TrayApp:
     def __init__(self, settings: Settings, log) -> None:
         self.st = settings
         self.log = log
-        self.client = DrcomClient(host=settings.host, use_https=settings.https, timeout=settings.timeout)
+        self.client = DrcomClient(
+            host=settings.host,
+            use_https=settings.https,
+            timeout=settings.timeout,
+            tls_verify=settings.tls_verify,
+            ca_file=settings.ca_file,
+        )
         self.watchdog = Watchdog(
             client=self.client,
             username=settings.username,
@@ -63,6 +69,7 @@ class TrayApp:
             recheck_delay=settings.recheck_delay,
             probe_urls=settings.probe_urls,
             logger=log,
+            state_path=settings.state_path,
         )
 
         self.state = STATE_UNKNOWN
@@ -322,29 +329,31 @@ class TrayApp:
 
     def _monitor_once(self) -> None:
         """执行一轮检测；检测与图标更新异常均不会终止后台循环。"""
-        online = self.watchdog.is_online()
-        if online:
-            if self.state != STATE_ONLINE:
-                self.log.info("网络已连接")
-            self.watchdog._miss = 0
-            self._set_state(STATE_ONLINE, f"已连接 · {time.strftime('%H:%M:%S')}")
+        outcome = self.watchdog.check_and_recover()
+        if outcome.online:
+            if outcome.login_attempted and outcome.result is not None:
+                self._set_state(STATE_ONLINE, f"已重连 · {time.strftime('%H:%M:%S')}")
+                self.log.info("自动重连成功")
+            else:
+                if self.state != STATE_ONLINE:
+                    self.log.info("网络已连接")
+                self._set_state(STATE_ONLINE, f"已连接 · {time.strftime('%H:%M:%S')}")
+        elif outcome.login_attempted and outcome.result is not None:
+            res = outcome.result
+            if res.status == "rate_limited":
+                self._set_state(STATE_OFFLINE, f"冷却中 · {time.strftime('%H:%M:%S')}")
+                self.log.warning("自动重连跳过：%s", res.msg)
+            else:
+                self._set_state(STATE_OFFLINE, f"重连失败：{res.msg}")
+                self.log.error("自动重连失败：%s", res.msg)
         else:
-            self.watchdog._miss += 1
-            self._set_state(STATE_OFFLINE, f"断开中（{self.watchdog._miss}）")
+            self._set_state(STATE_OFFLINE, f"断开中（{outcome.miss_count}）")
             self.log.warning(
                 "检测到离线（%d/%d）：%s",
-                self.watchdog._miss,
+                outcome.miss_count,
                 self.watchdog.fail_threshold,
-                self.watchdog.last_reason,
+                outcome.reason,
             )
-            if self.watchdog._miss >= self.watchdog.fail_threshold:
-                res = self.watchdog.try_login()
-                if res.ok:
-                    self._set_state(STATE_ONLINE, f"已重连 · {time.strftime('%H:%M:%S')}")
-                    self.log.info("自动重连成功")
-                else:
-                    self._set_state(STATE_OFFLINE, f"重连失败：{res.msg}")
-                    self.log.error("自动重连失败：%s", res.msg)
 
     def run(self) -> int:
         if win32gui is None:
@@ -402,178 +411,63 @@ WM_TRAY = win32con.WM_USER + 20 if win32con else 0x0400 + 20
 WM_UPDATE_TRAY = win32con.WM_APP + 20 if win32con else 0x8000 + 20
 
 
-def _query_processes() -> dict:
-    """返回 {pid: ppid}。优先 PowerShell，wmic 在新版 Windows 已弃用。"""
-    ps = (
-        "Get-CimInstance Win32_Process | "
-        "ForEach-Object { \"$($_.ProcessId) $($_.ParentProcessId)\" }"
-    )
-    for cmd, args in (
-        ("powershell", ["-NoProfile", "-Command", ps]),
-        ("wmic", ["process", "get", "ProcessId,ParentProcessId"]),
-    ):
-        try:
-            out = subprocess.run(
-                [cmd] + args, capture_output=True, timeout=20,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            ).stdout.decode("utf-8", errors="replace")
-            result = {}
-            for line in out.splitlines():
-                parts = line.split()
-                if len(parts) >= 2:
-                    try:
-                        result[int(parts[-2])] = int(parts[-1])
-                    except ValueError:
-                        continue
-            if result:
-                return result
-        except Exception:
-            continue
-    return {}
-
-
-def _my_process_tree(all_proc: dict) -> set:
-    """「我自己 + 我的所有子孙进程」的 PID 集合。
-
-    PyInstaller 单文件 exe 会 fork 出父子两个进程，它们在同一棵树内，
-    不算重复实例；用户再次双击产生的进程在另一棵树上。
-    """
-    tree = {os.getpid()}
-    changed = True
-    while changed:
-        changed = False
-        for pid, ppid in all_proc.items():
-            if ppid in tree and pid not in tree:
-                tree.add(pid)
-                changed = True
-    return tree
-
-
-def _already_running() -> bool:
-    """是否已有另一个*独立*实例在运行。
-
-    踩过的坑（都实测过，别改回去）：
-    1. 纯 Mutex 无效 —— PyInstaller fork 的子进程 CreateMutex 会复用
-       继承句柄，GetLastError 恒为 0，感知不到父进程的锁。
-    2. 纯进程树判断有竞态 —— 父进程启动时子进程还没创建完，
-       tasklist 里的 PID 不在自己树中，会误杀自己。
-    3. 在 exe 内部用 subprocess 调 PowerShell 会挂死 —— 无控制台环境
-       下管道不可靠，实测阻塞 >120 秒。
-    4. 只比启动时间也不行 —— PyInstaller 父子进程相差约 1 秒，
-       阈值设 3 秒仍可能误判（实测把自己拦掉了）。
-
-    最终方案（psutil 纯内存遍历，不启子进程）：
-    A. 先排除「我的祖先和后代」—— 用 ppid 链双向遍历，父子进程天然豁免。
-    B. 剩下的同名进程里，若启动时间早于我 10 秒以上，才是重复实例。
-       10 秒远大于 fork 耗时（约 1 秒），又远小于用户重复双击的间隔。
-
-    :return: True 表示已有另一个独立实例在跑（本次应退出）
-    """
-    try:
-        import psutil  # type: ignore
-    except ImportError:
-        return False  # 无 psutil 则不保护，保证程序一定能起来
-
-    try:
-        me = psutil.Process(os.getpid())
-        my_start = me.create_time()
-        my_name = me.name().lower()
-    except Exception:
-        return False
-
-    # --- A. 收集我的祖先 ---
-    relatives = {os.getpid()}
-    try:
-        cur = me
-        for _ in range(10):  # 最多向上 10 层，防环
-            ppid = cur.ppid()
-            if ppid in relatives:
-                break
-            relatives.add(ppid)
-            cur = psutil.Process(ppid)
-    except Exception:
-        pass
-
-    # --- B. 收集我的后代 ---
-    try:
-        all_proc = list(psutil.process_iter(["pid", "ppid", "name", "create_time"]))
-    except Exception:
-        return False
-
-    changed = True
-    while changed:
-        changed = False
-        for info in all_proc:
-            pid = info.info.get("pid")
-            ppid = info.info.get("ppid")
-            if pid is not None and ppid in relatives and pid not in relatives:
-                relatives.add(pid)
-                changed = True
-
-    # --- C. 判断是否另有独立实例 ---
-    for info in all_proc:
-        try:
-            if (info.info.get("name") or "").lower() != my_name:
-                continue
-            pid = info.info.get("pid")
-            if pid is None or pid in relatives:
-                continue
-            ct = info.info.get("create_time")
-            if ct is None:
-                continue
-            if my_start - ct > 10:
-                return True
-        except (psutil.NoSuchProcess, psutil.AccessDenied):
-            continue
-    return False
-
-
-def main(argv: Optional[list] = None) -> int:
+def main(argv: Optional[list] = None, config_path: Optional[str] = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
 
-    # 已经有一个实例在跑 -> 直接退出，避免重复托盘 / 重复登录互相踢
-    if _already_running():
+    # 已经有一个实例在跑 -> 直接退出，避免重复托盘 / 重复登录互相踢。
+    # 命名互斥量由内核在进程退出时自动释放，不会残留锁。
+    lock = acquire_instance_lock()
+    if lock is None:
         return 0
 
-    # 自启时传入 --chdir，保证能找到同目录的 config.ini
-    if "--chdir" in argv:
-        idx = argv.index("--chdir")
-        if idx + 1 < len(argv):
-            os.chdir(argv[idx + 1])
-            del argv[idx : idx + 2]
+    try:
+        # 自启时传入 --chdir，保证能找到同目录的 config.ini
+        if "--chdir" in argv:
+            idx = argv.index("--chdir")
+            if idx + 1 < len(argv):
+                os.chdir(argv[idx + 1])
+                del argv[idx : idx + 2]
 
-    # 打包成 exe 后，工作目录可能不是 exe 所在目录，统一切过去
-    if getattr(sys, "frozen", False):
-        os.chdir(os.path.dirname(sys.executable))
+        # 打包成 exe 后，工作目录可能不是 exe 所在目录，统一切过去
+        if getattr(sys, "frozen", False):
+            os.chdir(os.path.dirname(sys.executable))
 
-    st = load()
-    log = setup_logging(
-        level=st.log_level,
-        log_file=st.log_file,
-        max_bytes=st.max_bytes,
-        backup_count=st.backup_count,
-        quiet=True,  # 无窗口，不往控制台写
-    )
+        st = load(config_path)
+        log = setup_logging(
+            level=st.log_level,
+            log_file=st.log_file,
+            max_bytes=st.max_bytes,
+            backup_count=st.backup_count,
+            quiet=True,  # 无窗口，不往控制台写
+        )
+        if st.credential_error:
+            log.error("无法解密已保存的密码：%s", st.credential_error)
+        if st.https and not st.tls_verify:
+            log.warning("已按配置关闭 HTTPS 证书校验（tls_verify = false），存在中间人风险")
+        elif not st.https:
+            log.warning("已按配置使用明文 HTTP（https = false），账号密码可能被窃听")
 
-    # 配置没填 -> 弹图形化配置窗口（exe 无控制台，不能用 input）
-    if is_placeholder(st):
-        from .config import user_config_path
-        from .setup_gui import show_config_dialog
+        # 配置没填 -> 弹图形化配置窗口（exe 无控制台，不能用 input）
+        if is_placeholder(st):
+            from .config import user_config_path
+            from .setup_gui import show_config_dialog
 
-        target = user_config_path()
-        ok = show_config_dialog(st, target)
-        if not ok:
-            log.info("用户取消配置，程序退出")
-            return 0
-        st = load()  # 重新读取刚写入的配置
-        log.info("已保存配置，账号：%s", st.username)
+            target = config_path or user_config_path()
+            ok = show_config_dialog(st, target)
+            if not ok:
+                log.info("用户取消配置，程序退出")
+                return 0
+            st = load(target)  # 重新读取刚写入的配置
+            log.info("已保存配置，账号：%s", st.username)
 
-    if not st.username or not st.password:
-        log.error("config.ini 未填写账号密码，托盘程序退出")
-        return 2
+        if not st.username or not st.password:
+            log.error("config.ini 未填写账号密码，托盘程序退出")
+            return 2
 
-    app = TrayApp(st, log)
-    return app.run()
+        app = TrayApp(st, log)
+        return app.run()
+    finally:
+        release_instance_lock(lock)
 
 
 if __name__ == "__main__":

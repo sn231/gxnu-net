@@ -3,10 +3,47 @@
 from __future__ import annotations
 
 import time
+from dataclasses import dataclass
 from typing import Optional
 
 from .drcom import DrcomClient, LoginResult
 from .ratelimit import RateLimiter
+
+
+@dataclass
+class CheckOutcome:
+    """一轮检测/重连的结果，供 CLI 与托盘共享。"""
+
+    online: bool
+    miss_count: int
+    login_attempted: bool = False
+    result: Optional[LoginResult] = None
+    reason: str = ""
+
+
+def probe_http(probe_urls, timeout: float = 8.0) -> bool:
+    """用外网地址判断是否可达。任一地址成功即返回 True。
+
+    使用系统 CA 校验 HTTPS 证书并显式禁用系统代理，避免代理未启动时误判掉线。
+    """
+    if not probe_urls:
+        return False
+    import ssl
+    import urllib.request
+
+    ctx = ssl.create_default_context()
+    for url in probe_urls:
+        try:
+            req = urllib.request.Request(url, method="HEAD", headers={"User-Agent": "gxnu-net"})
+            opener = urllib.request.build_opener(
+                urllib.request.ProxyHandler({}),
+                urllib.request.HTTPSHandler(context=ctx),
+            )
+            with opener.open(req, timeout=timeout):
+                return True
+        except Exception:
+            continue
+    return False
 
 
 class Watchdog:
@@ -31,6 +68,7 @@ class Watchdog:
         recheck_delay: int = 10,
         probe_urls: Optional[list] = None,
         logger=None,
+        state_path: str = "",
     ) -> None:
         self.client = client
         self.username = username
@@ -43,35 +81,23 @@ class Watchdog:
         self.log = logger
         self.last_reason = ""
 
-        # 防暴力破解：默认两次登录至少间隔 30 秒，5 分钟内最多 3 次
-        self.limiter = RateLimiter(min_interval=30.0, max_attempts=3, window=300.0)
+        # 防暴力破解：默认两次登录至少间隔 30 秒，5 分钟内最多 3 次。
+        # state_path 存在时，冷却时间会跨进程/重启保留。
+        self.limiter = RateLimiter(
+            min_interval=30.0,
+            max_attempts=3,
+            window=300.0,
+            state_path=state_path,
+        )
 
         self._miss = 0
         self._stop = False
+        self._was_offline = False
 
     # ------------------------------------------------------------------ #
     def _probe_http(self) -> bool:
         """用外网地址探测。任一可达即认为在线。"""
-        import ssl
-        import urllib.request
-
-        ctx = ssl.create_default_context()
-        ctx.check_hostname = False
-        ctx.verify_mode = ssl.CERT_NONE
-
-        for url in self.probe_urls:
-            try:
-                req = urllib.request.Request(url, method="HEAD", headers={"User-Agent": "gxnu-net"})
-                # 同样禁用代理（原因见 drcom.py 中的说明）
-                opener = urllib.request.build_opener(
-                    urllib.request.ProxyHandler({}),
-                    urllib.request.HTTPSHandler(context=ctx),
-                )
-                with opener.open(req, timeout=self.client.timeout) as _r:
-                    return True
-            except Exception:
-                continue
-        return False
+        return probe_http(self.probe_urls, self.client.timeout)
 
     def is_online(self) -> bool:
         """综合判断是否在线；``last_reason`` 记录本次判定依据。"""
@@ -119,6 +145,31 @@ class Watchdog:
             self.limiter.penalize(300)
         return res
 
+    def check_and_recover(self) -> CheckOutcome:
+        """执行一轮“检测 -> 确认 -> 重连”，并返回结构化结果。
+
+        CLI 守护循环与托盘监控都调用这个方法，不再各自维护一份阈值/计数逻辑。
+        """
+        online = self.is_online()
+        if online:
+            self._miss = 0
+            return CheckOutcome(True, 0, reason=self.last_reason)
+
+        self._miss += 1
+        if self._miss < self.fail_threshold:
+            return CheckOutcome(False, self._miss, reason=self.last_reason)
+
+        res = self.try_login()
+        if res.ok:
+            self._miss = 0
+        return CheckOutcome(
+            online=res.ok,
+            miss_count=self._miss,
+            login_attempted=True,
+            result=res,
+            reason=self.last_reason,
+        )
+
     def run_forever(self) -> None:
         """阻塞式守护循环，直到 :meth:`stop` 被调用或收到 KeyboardInterrupt。"""
         if self.log:
@@ -131,31 +182,34 @@ class Watchdog:
 
         while not self._stop:
             try:
-                online = self.is_online()
+                outcome = self.check_and_recover()
             except Exception as exc:
-                online = False
+                outcome = None
                 if self.log:
-                    self.log.debug("检测异常：%s", exc)
+                    self.log.exception("检测异常：%s", exc)
 
-            if online:
-                if self._miss and self.log:
-                    self.log.debug("网络恢复，离线计数归零")
-                self._miss = 0
-            else:
-                self._miss += 1
-                if self.log:
-                    self.log.warning(
-                        "检测到离线（%d/%d）：%s", self._miss, self.fail_threshold, self.last_reason
-                    )
-                if self._miss >= self.fail_threshold:
-                    res = self.try_login()
+            if outcome is not None:
+                if outcome.online:
+                    if self._was_offline and self.log:
+                        self.log.info("网络已恢复在线")
+                else:
                     if self.log:
-                        if res.ok:
-                            self.log.info("已重新登录：%s", res.msg)
-                        elif res.status == "rate_limited":
-                            self.log.warning("跳过本次登录：%s", res.msg)
-                        else:
-                            self.log.error("重新登录失败：%s", res.msg)
+                        self.log.warning(
+                            "检测到离线（%d/%d）：%s",
+                            outcome.miss_count,
+                            self.fail_threshold,
+                            outcome.reason,
+                        )
+                    if outcome.login_attempted and outcome.result is not None:
+                        res = outcome.result
+                        if self.log:
+                            if res.ok:
+                                self.log.info("已重新登录：%s", res.msg)
+                            elif res.status == "rate_limited":
+                                self.log.warning("跳过本次登录：%s", res.msg)
+                            else:
+                                self.log.error("重新登录失败：%s", res.msg)
+                self._was_offline = not outcome.online
 
             self._sleep(self.next_delay())
 

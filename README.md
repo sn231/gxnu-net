@@ -2,6 +2,8 @@
 
 广西师范大学校园网（Dr.COM）自动认证与掉线重连工具。使用 Python 实现，支持 Windows 系统托盘、首次运行配置窗口、命令行和开机自启。
 
+> 当前本地升级版 **v1.1.0**：密码改用 Windows DPAPI 加密、默认校验 HTTPS 证书、限流冷却跨进程持久化、托盘与守护共用同一套重连状态机、修复打包版开机自启路径，并补充测试与发布工作流。详见 [CHANGELOG.md](CHANGELOG.md)。
+
 ## 使用方法
 
 需要 Python 3.10 或更新版本。在 Windows 下执行：
@@ -24,9 +26,11 @@ python -m gxnu_net --logout
 # 开启或关闭开机自启
 python -m gxnu_net --autostart on
 python -m gxnu_net --autostart off
+# 把旧配置里的明文密码迁移为 DPAPI 密文
+python -m gxnu_net --protect-password
 ```
 
-托盘提供查看状态、立即重连、打开日志和退出等操作。开机自启使用当前用户的 Windows 注册表 Run 项。
+托盘提供查看状态、立即重连、打开日志和退出等操作。开机自启使用当前用户的 Windows 注册表 Run 项；打包成 exe 后也使用 exe 自身路径，不再指向临时解压目录。
 
 ## 校园网认证原理
 
@@ -108,8 +112,9 @@ flowchart TD
 ## 隐私与安全
 
 - 本仓库仅包含源码、虚构测试数据和配置模板。真实账号配置、日志、原始压缩包和打包程序不入库。
-- `config.ini` 明文保存账号密码，请勿提交、分享或截图公开。
-- 认证时账号密码会发送给校园网门户，登录接口使用 GET 参数。当前实现关闭 HTTPS 证书及主机名校验，存在中间人攻击风险。
+- 通过向导、托盘或 `--protect-password` 保存时，密码使用 Windows DPAPI（`CryptProtectData`）加密，`config.ini` 只保存 `password_dpapi` 密文；换 Windows 用户或换电脑后无法解密，需要重新填写密码。旧版明文 `config.ini` 仍可直接读取，方便升级。
+- 默认开启 HTTPS 证书与主机名校验（2026-12 实测 `yc.gxnu.edu.cn` 可通过系统 CA 校验）。如学校使用自签证书，可在 `[network]` 用 `ca_file` 指定学校 CA；只有在确有必要时才设 `tls_verify = false`，此时连接仍加密但不再校验证书，存在中间人风险。
+- 认证时账号密码会发送给校园网门户，登录接口使用 GET 参数，异常信息中的密码原文、URL 编码和 `upass=` 查询参数会被脱敏后再显示/记录。
 - 门户响应和异常信息可能含账号、IP 或请求信息，分享日志前需要脱敏。
 - 发布前的检查范围及处理见 [发布检查](docs/PUBLICATION_REVIEW.md)。
 
@@ -118,11 +123,12 @@ flowchart TD
 ```powershell
 python -m pip install -r requirements-dev.txt
 python tests/test_smoke.py
+python -m unittest discover -s tests -p "test_*.py" -v
 python -m pytest tests -q
 python -m PyInstaller gxnu_net.spec
 ```
 
-测试使用虚构账号和密码，不进行真实校园网认证。打包产物位于 `dist/`。发布时只复制程序、配置模板和使用说明，不要复制本机 `config.ini` 或日志。
+测试使用虚构账号和密码，不进行真实校园网认证。打包产物位于 `dist/`。推送 `v*` 标签后，`.github/workflows/release.yml` 会自动跑测试、构建 Windows exe 并发布 Release。发布时只复制程序、配置模板和使用说明，不要复制本机 `config.ini`、日志或 `.gxnu-net.state`。
 
 ## 目录结构
 
@@ -134,9 +140,14 @@ python -m PyInstaller gxnu_net.spec
 | `gxnu_net/tray.py` | Windows 托盘与后台检测线程 |
 | `gxnu_net/setup_gui.py` | 首次运行配置窗口 |
 | `gxnu_net/config.py` | 配置加载、模板识别与路径选择 |
+| `gxnu_net/secure_store.py` | Windows DPAPI 密码加解密 |
+| `gxnu_net/single_instance.py` | Windows 命名互斥量单实例保护 |
 | `gxnu_net/autostart.py` | 当前用户开机自启 |
 | `gxnu_net/logging_setup.py` | 控制台与轮转日志 |
 | `gxnu_net/cli.py` | 命令行入口与各模式调度 |
 
 门户协议或校园网策略变化后，可能需要调整实现。
 
+## 许可证
+
+本项目采用 [MIT License](LICENSE)。（升级版补充的许可证文件；如上游作者有不同安排，以作者决定为准。）

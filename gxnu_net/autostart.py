@@ -24,6 +24,11 @@ def _exe_and_args() -> tuple[str, str]:
     用 pythonw.exe 而不是 python.exe：前者不创建控制台窗口。
     启动 tray.pyw 而不是 -m gxnu_net.tray，避免工作目录导致找不到包。
     """
+    # PyInstaller 打包后 sys.executable 才是用户看到的 exe；__file__ 位于
+    # 临时解压目录 _MEIPASS，写进自启会随程序退出而失效。
+    if getattr(sys, "frozen", False):
+        return sys.executable, ""
+
     here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     script = os.path.join(here, "tray.pyw")
 
@@ -39,7 +44,7 @@ def _exe_and_args() -> tuple[str, str]:
 
 def _command() -> str:
     exe, args = _exe_and_args()
-    return f'"{exe}" {args}'
+    return f'"{exe}"' + (f" {args}" if args else "")
 
 
 def enable() -> bool:

@@ -83,19 +83,30 @@ class DrcomClient:
         use_https: bool = True,
         timeout: float = 8.0,
         en_md5: bool = False,
+        tls_verify: bool = True,
+        ca_file: str = "",
     ) -> None:
         self.host = host.rstrip("/")
         self.use_https = use_https
         self.timeout = timeout
+        self.tls_verify = bool(tls_verify)
         # 门户后端 en_md5=0 -> 密码明文。若学校改为 1，密码需
         # md5(PID + pwd + CALG) + CALG + PID，见 a40.js default_login。
         self.en_md5 = en_md5
         self.base = f"{'https' if use_https else 'http'}://{self.host}"
 
-        # 门户使用自签证书，这里放宽校验但不禁用，避免整站明文传输。
-        self._ssl_ctx = ssl.create_default_context()
-        self._ssl_ctx.check_hostname = False
-        self._ssl_ctx.verify_mode = ssl.CERT_NONE
+        # 默认使用系统 CA 校验 HTTPS 证书与主机名（2026-12 实测 yc.gxnu.edu.cn
+        # 可通过系统 CA 校验）。若某个校区/时期确实使用自签证书，可在 config.ini
+        # 里用 ca_file 指定学校 CA，或显式设置 tls_verify = false 退回仅加密。
+        if self.tls_verify:
+            try:
+                self._ssl_ctx = ssl.create_default_context(cafile=ca_file or None)
+            except (OSError, ssl.SSLError) as exc:
+                raise ValueError(f"无法加载 CA 证书文件 {ca_file!r}：{exc}") from exc
+        else:
+            self._ssl_ctx = ssl.create_default_context()
+            self._ssl_ctx.check_hostname = False
+            self._ssl_ctx.verify_mode = ssl.CERT_NONE
 
         # 模拟浏览器，避免被网关按 UA 拒绝
         self._ua = (
@@ -224,13 +235,38 @@ class DrcomClient:
         try:
             data = self._get("/drcom/login", params)
         except Exception as exc:  # 网络层异常
-            return LoginResult(False, "error", f"请求失败：{exc}")
+            return LoginResult(False, "error", f"请求失败：{self._redact(str(exc), password)}")
 
         if self._parse_result_ok(data):
             return LoginResult(True, "ok", "登录成功", data)
 
         msg = str(data.get("msga") or data.get("msg") or "未知错误")
-        return LoginResult(False, "fail", self._humanize(msg), data)
+        return LoginResult(False, "fail", self._redact(self._humanize(msg), password), data)
+
+    @staticmethod
+    def _redact(text: str, password: str = "") -> str:
+        """从错误/日志文本中抹掉密码（原文与 URL 编码形式）及查询串凭据。"""
+        text = str(text)
+        secrets = []
+        if password:
+            secrets.extend(
+                [
+                    password,
+                    urllib.parse.quote(password, safe=""),
+                    urllib.parse.quote_plus(password),
+                ]
+            )
+        for secret in secrets:
+            if secret:
+                text = text.replace(secret, "***")
+        # 兜底：形如 ?upass=xxx&... 的查询串（即使密码不是当前登录密码）。
+        text = re.sub(
+            r"([?&](?:upass|user_password|password)=)[^&\s]*",
+            r"\1***",
+            text,
+            flags=re.IGNORECASE,
+        )
+        return text
 
     @staticmethod
     def _parse_result_ok(data: Dict[str, Any]) -> bool:
@@ -250,7 +286,7 @@ class DrcomClient:
         try:
             data = self._get("/drcom/logout", params)
         except Exception as exc:
-            return LoginResult(False, "error", f"请求失败：{exc}")
+            return LoginResult(False, "error", f"请求失败：{self._redact(str(exc))}")
 
         ok = str(data.get("result")) in ("1", "ok")
         msg = str(data.get("msg") or ("注销成功" if ok else "注销失败"))

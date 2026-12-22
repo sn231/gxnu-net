@@ -6,6 +6,9 @@
 ; 学号（校园网上网账号）
 username = 你的学号
 ; 密码（明文填写，en_md5=0 时直接提交；脚本不会把密码写入日志）
+; 通过向导/程序保存时会自动改为 Windows DPAPI 密文（password_dpapi），
+; 明文 password 留空。若已有明文密码，可执行：
+;   python -m gxnu_net --protect-password
 password = 你的密码
 
 ; 运营商 / 出口线路，对应表单里的 R3 字段
@@ -21,6 +24,12 @@ isp = 0
 host = yc.gxnu.edu.cn
 ; 是否使用 https
 https = true
+; 是否校验证书与主机名（推荐 true；2026-12 实测 yc.gxnu.edu.cn 可通过系统 CA 校验）
+; 如学校某校区使用自签证书，优先用 ca_file 指定学校 CA；
+; 仅在确有必要时才设为 false（连接仍加密，但存在中间人风险）。
+tls_verify = true
+; 额外的 CA 证书文件（PEM 格式，相对路径相对于本配置文件所在目录），留空使用系统 CA
+ca_file =
 
 ; 联网检测地址（用于判断掉线）。门户会把常见检测域名列入黑名单，
 ; 因此这里直接请求门户自身的状态接口来判定，最准。

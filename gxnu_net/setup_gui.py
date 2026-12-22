@@ -8,12 +8,11 @@
 
 from __future__ import annotations
 
-import os
 import tkinter as tk
 from tkinter import messagebox, ttk
 from typing import Optional
 
-from .config import Settings
+from .config import Settings, save_config
 from .drcom import ISP_CHOICES
 
 _ENTRY_WIDTH = 32
@@ -80,7 +79,7 @@ class ConfigDialog:
 
         ttk.Label(
             frame,
-            text="提示：密码结尾的点号等特殊字符请原样输入",
+            text="提示：密码结尾的点号等特殊字符请原样输入\n密码会用 Windows DPAPI 加密保存，配置文件中不含明文。",
             foreground="#888888",
             font=("Microsoft YaHei", 8),
         ).grid(row=5, column=0, columnspan=2, sticky="w", pady=(10, 0))
@@ -133,10 +132,16 @@ class ConfigDialog:
         self.st.password = pwd
         self.st.isp = isp
         try:
-            self._write()
-        except OSError as exc:
+            encrypted = save_config(self.path, self.st)
+        except Exception as exc:
             messagebox.showerror("保存失败", f"无法写入配置文件：{exc}", parent=self.root)
             return
+        if not encrypted:
+            messagebox.showwarning(
+                "密码未加密",
+                "当前系统无法使用 Windows DPAPI，密码将以明文写入配置文件，请注意保护。",
+                parent=self.root,
+            )
 
         self.saved = True
         self.root.destroy()
@@ -145,38 +150,6 @@ class ConfigDialog:
         self.saved = False
         if self.root is not None:
             self.root.destroy()
-
-    def _write(self) -> None:
-        content = f"""; gxnu-net 配置 - 由配置向导生成
-; 本文件含密码，请勿分享或提交到 Git。
-
-[account]
-username = {self.st.username}
-password = {self.st.password}
-isp = {self.st.isp}
-
-[network]
-host = {self.st.host}
-https = {'true' if self.st.https else 'false'}
-probe_urls = {','.join(self.st.probe_urls)}
-
-[daemon]
-interval = {self.st.interval}
-timeout = {self.st.timeout}
-fail_threshold = {self.st.fail_threshold}
-
-[log]
-file = {self.st.log_file}
-level = {self.st.log_level}
-max_bytes = {self.st.max_bytes}
-backup_count = {self.st.backup_count}
-"""
-        d = os.path.dirname(os.path.abspath(self.path))
-        if d:
-            os.makedirs(d, exist_ok=True)
-        with open(self.path, "w", encoding="utf-8") as fh:
-            fh.write(content)
-
 
 def show_config_dialog(settings: Settings, config_path: str) -> bool:
     """弹出配置窗口。无 GUI 环境（无显示器 / 无 tkinter）时返回 False。"""

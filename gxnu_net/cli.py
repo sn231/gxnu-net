@@ -14,14 +14,14 @@ import argparse
 import getpass
 import os
 import sys
-import time
 from typing import Optional
 
 from . import __version__
-from .config import Settings, is_placeholder, load
+from .config import Settings, is_placeholder, load, save_config
 from .drcom import ISP_CHOICES, DrcomClient
 from .logging_setup import setup as setup_logging
-from .watchdog import Watchdog
+from .ratelimit import RateLimiter
+from .watchdog import Watchdog, probe_http
 
 APP = "gxnu-net"
 
@@ -29,40 +29,6 @@ APP = "gxnu-net"
 # --------------------------------------------------------------------------- #
 # 配置向导
 # --------------------------------------------------------------------------- #
-def _write_config(path: str, st: Settings) -> None:
-    template = f"""; {APP} 配置 —— 由配置向导生成
-; 本文件包含你的校园网密码，请勿分享或提交到 Git。
-
-[account]
-username = {st.username}
-password = {st.password}
-isp = {st.isp}
-
-[network]
-host = {st.host}
-https = {'true' if st.https else 'false'}
-probe_urls = {','.join(st.probe_urls)}
-
-[daemon]
-interval = {st.interval}
-timeout = {st.timeout}
-fail_threshold = {st.fail_threshold}
-recheck_delay = {st.recheck_delay}
-
-[log]
-file = {st.log_file}
-level = {st.log_level}
-max_bytes = {st.max_bytes}
-backup_count = {st.backup_count}
-"""
-    with open(path, "w", encoding="utf-8") as fh:
-        fh.write(template)
-    try:
-        os.chmod(path, 0o600)
-    except OSError:
-        pass  # Windows 上没有严格的 0600，忽略
-
-
 def _prompt(question: str, secret: bool = False) -> str:
     """读取一行输入。非交互 / EOF 时抛出 RuntimeError，由调用方给出友好提示。"""
     try:
@@ -92,8 +58,12 @@ def run_wizard(st: Settings, config_path: str) -> Settings:
     isp = _prompt("请选择 [0]: ") or "0"
     st.isp = isp if isp in ISP_CHOICES else "0"
 
-    _write_config(config_path, st)
-    print(f"\n已写入 {os.path.abspath(config_path)}\n")
+    encrypted = save_config(config_path, st)
+    print(f"\n已写入 {os.path.abspath(config_path)}")
+    if encrypted:
+        print("密码已使用 Windows DPAPI 加密保存，配置文件中不含明文密码。\n")
+    else:
+        print("提示：当前系统无法使用 DPAPI，密码仍为明文保存，请注意保护配置文件。\n")
     return st
 
 
@@ -165,7 +135,13 @@ def cmd_status(client: DrcomClient, st: Settings, log) -> int:
     return 1
 
 
-def cmd_login(client: DrcomClient, st: Settings, log, force: bool = False) -> int:
+def cmd_login(
+    client: DrcomClient,
+    st: Settings,
+    log,
+    force: bool = False,
+    limiter: Optional[RateLimiter] = None,
+) -> int:
     """强制登录一次。
 
     注意：网关对连续失败有锁定机制（约 10 分钟），
@@ -184,6 +160,15 @@ def cmd_login(client: DrcomClient, st: Settings, log, force: bool = False) -> in
         else:
             print("非交互环境，已跳过。若确需重登，请加 --force")
             return 0
+
+    if limiter is not None:
+        delay = limiter.wait_time()
+        if delay > 0:
+            print(f"登录冷却中：{delay:.0f} 秒后再试（网关有连续失败锁定机制）")
+            return 2
+        if not limiter.acquire():
+            print("登录频率受限，已跳过本次登录")
+            return 2
 
     res = client.login(st.username, st.password, st.isp)
     if res.ok:
@@ -207,11 +192,12 @@ def cmd_once(client: DrcomClient, st: Settings, log) -> int:
     """检测一次，掉线就登录（适合放进计划任务 / cron）。"""
     online = client.is_online(st.username)
     if online is None:
-        online = _probe_fallback(st, client)
+        online = probe_http(st.probe_urls, client.timeout)
     if online:
         print("已在线，无需登录")
         return 0
-    return cmd_login(client, st, log)
+    limiter = RateLimiter(state_path=st.state_path)
+    return cmd_login(client, st, log, limiter=limiter)
 
 
 def cmd_daemon(client: DrcomClient, st: Settings, log) -> int:
@@ -225,6 +211,7 @@ def cmd_daemon(client: DrcomClient, st: Settings, log) -> int:
         recheck_delay=st.recheck_delay,
         probe_urls=st.probe_urls,
         logger=log,
+        state_path=st.state_path,
     )
     # 启动时先立刻补一次，避免干等一个周期
     if not wd.is_online():
@@ -278,25 +265,43 @@ def cmd_autostart(action: str) -> int:
     return 0
 
 
-def _probe_fallback(st: Settings, client: DrcomClient) -> bool:  # pragma: no cover
-    import ssl
-    import urllib.request
+def cmd_protect_password(st: Settings, config_path: Optional[str] = None) -> int:
+    """把已有明文密码迁移为 Windows DPAPI 密文。"""
+    import configparser
 
-    ctx = ssl.create_default_context()
-    ctx.check_hostname = False
-    ctx.verify_mode = ssl.CERT_NONE
-    for url in st.probe_urls:
-        try:
-            req = urllib.request.Request(url, method="HEAD", headers={"User-Agent": APP})
-            opener = urllib.request.build_opener(
-                urllib.request.ProxyHandler({}),
-                urllib.request.HTTPSHandler(context=ctx),
-            )
-            with opener.open(req, timeout=client.timeout):
-                return True
-        except Exception:
-            continue
-    return False
+    target = config_path or st.config_path or ""
+    if not target:
+        from .config import user_config_path
+
+        target = user_config_path()
+    if not os.path.isfile(target):
+        print(f"找不到配置文件：{target}", file=sys.stderr)
+        return 1
+
+    cp = configparser.ConfigParser(interpolation=None)
+    cp.optionxform = str  # type: ignore[assignment]
+    cp.read(target, encoding="utf-8-sig")
+    if not cp.has_section("account"):
+        print("配置文件中没有 [account] 段，无法迁移。", file=sys.stderr)
+        return 1
+    if not cp.get("account", "password", fallback="").strip():
+        if cp.get("account", "password_dpapi", fallback="").strip():
+            print("密码已经是 DPAPI 加密保存，无需迁移。")
+            return 0
+        print("配置中没有明文密码可迁移。", file=sys.stderr)
+        return 1
+
+    # 重新读取（含明文密码），再以加密方式写回。
+    fresh = load(target)
+    if fresh.credential_error:
+        print(f"读取配置失败：{fresh.credential_error}", file=sys.stderr)
+        return 1
+    encrypted = save_config(target, fresh)
+    if not encrypted:
+        print("当前系统无法使用 Windows DPAPI，配置未修改。", file=sys.stderr)
+        return 1
+    print(f"已加密保存密码：{os.path.abspath(target)}")
+    return 0
 
 
 # --------------------------------------------------------------------------- #
@@ -315,6 +320,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--logout", action="store_true", help="下线")
     p.add_argument("--daemon", action="store_true", help="后台守护：持续检测并自动重连")
     p.add_argument("--tray", action="store_true", help="系统托盘常驻（无窗口，需 pywin32）")
+    p.add_argument(
+        "--protect-password",
+        action="store_true",
+        help="把 config.ini 中的明文密码迁移为 Windows DPAPI 加密保存",
+    )
     p.add_argument(
         "--autostart",
         nargs="?",
@@ -335,10 +345,14 @@ def main(argv: Optional[list] = None) -> int:
     st = load(args.config)
     if args.interval:
         st.interval = max(5, args.interval)
+    if st.credential_error:
+        print(f"警告：无法解密已保存的密码：{st.credential_error}", file=sys.stderr)
 
     # --autostart 是自启管理，不需要账号密码，也不需要网络
     if args.autostart:
         return cmd_autostart(args.autostart)
+    if args.protect_password:
+        return cmd_protect_password(st, args.config)
 
     # --status 不需要账号密码
     needs_cred = not args.status
@@ -356,15 +370,25 @@ def main(argv: Optional[list] = None) -> int:
     if args.tray:
         from .tray import main as tray_main
 
-        return tray_main()
-
-    client = DrcomClient(host=st.host, use_https=st.https, timeout=st.timeout)
+        return tray_main(config_path=args.config)
 
     try:
+        client = DrcomClient(
+            host=st.host,
+            use_https=st.https,
+            timeout=st.timeout,
+            tls_verify=st.tls_verify,
+            ca_file=st.ca_file,
+        )
+        if st.https and not st.tls_verify:
+            log.warning("已按配置关闭 HTTPS 证书校验（tls_verify = false），连接仍加密但存在中间人风险")
+        elif not st.https:
+            log.warning("已按配置使用明文 HTTP（https = false），账号密码可能被窃听")
         if args.status:
             return cmd_status(client, st, log)
         if args.login:
-            return cmd_login(client, st, log, force=args.force)
+            limiter = RateLimiter(state_path=st.state_path)
+            return cmd_login(client, st, log, force=args.force, limiter=limiter)
         if args.logout:
             return cmd_logout(client, st, log)
         if args.once:
