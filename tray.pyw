@@ -16,7 +16,7 @@ if HERE not in sys.path:
     sys.path.insert(0, HERE)
 os.chdir(HERE)  # 保证能读到同目录的 config.ini
 
-from gxnu_net.tray import main  # noqa: E402
+from gxnu_net.gui import main  # noqa: E402
 
 if __name__ == "__main__":
     sys.exit(main())

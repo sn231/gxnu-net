@@ -1,0 +1,53 @@
+# 更新记录
+
+## v1.2.0 · 2026-12-22
+
+### 图形界面重写（PySide6 + Fluent Widgets）
+- 新增 `gxnu_net/gui.py`：基于 `FluentWindow` 的主窗口，包含 **首页 / 账号 / 设置** 三个页面，支持浅色/深色/跟随系统主题。
+- 首页显示实时连接状态、账号与运营商、认证网关、TLS 校验、检测间隔、离线确认次数、登录保护策略和最近日志；提供立即检测、重新连接、注销、暂停/恢复守护、打开日志。
+- 账号页支持学号、密码（可切换显示）、运营商、网关域名、HTTPS、证书校验和额外 CA 文件；密码继续使用 Windows DPAPI 加密保存。
+- 设置页支持检测间隔、超时、离线确认、快速复查、外网探测地址、日志级别、主题和开机自启。
+- 使用 Qt `QSystemTrayIcon` 替代旧 Win32 托盘：关闭主窗口默认隐藏到托盘并继续守护；托盘菜单可显示主窗口、检测、重连、暂停/恢复和退出。
+- `gxnu_net/setup_gui.py` 从 tkinter 重写为 PySide6 + Fluent Widgets 对话框，保留 `show_config_dialog()` 兼容入口。
+- 后台守护改为 `Controller` 线程，通过 Qt 信号回到主线程更新界面；与 CLI 共用 `Watchdog.check_and_recover()` 状态机。
+
+### 入口与打包
+- `python -m gxnu_net --gui` 启动图形界面；`--tray` 作为兼容别名指向同一界面。
+- `gxnu_net_app.py` 无参数双击打开图形界面，带参数时交给 CLI 解析，修复此前打包 exe 忽略 `--version` / `--protect-password` 等参数的问题。
+- `start.bat` / `tray.pyw` 改为启动新图形界面；保留 `gxnu_net/tray.py` 旧实现与测试作为兼容。
+- 依赖新增 `PySide6` 与 `PySide6-Fluent-Widgets`（PySide6 对应的 Fluent Widgets 包；`PyQt-Fluent-Widgets` 只支持 PyQt5，不能混用）。
+- `gxnu_net.spec` 增加 GUI 与 qfluentwidgets/qframelesswindow 等隐藏导入。
+
+### 验证
+- `python tests/test_smoke.py` 41 项通过。
+- 使用临时目录安装 PySide6 / PySide6-Fluent-Widgets / pywin32 / Pillow 后，`unittest` 共 27 项全部通过（含 7 项旧托盘测试和 3 项 GUI 测试）。
+- 在 Qt offscreen 平台下成功创建主窗口三页并保存加密配置；已在 Windows 平台渲染首页/账号/设置截图做布局检查，并修复设置页在小窗口下的滚动问题。
+- 已重新构建 Windows 单文件 `dist/gxnu-net.exe`（约 51.5 MB，含 PySide6 + Fluent Widgets）；验证 `--version`、`--protect-password` 和 `--gui` 启动（offscreen 下保持运行）。
+
+## v1.1.0 · 2026-12-22
+
+本版本是针对安全、可靠性和工程化不足的本地升级，协议与命令行用法保持向后兼容。
+
+### 安全
+- **密码加密保存**：新增 `gxnu_net/secure_store.py`，使用 Windows DPAPI（`CryptProtectData`）加密校园网密码；向导、托盘配置窗口和保存逻辑只写入 `password_dpapi`，配置文件中不再保留明文密码。旧版明文 `config.ini` 仍可直接读取。
+- **迁移命令**：新增 `python -m gxnu_net --protect-password`，把已有明文密码迁移为 DPAPI 密文；重复执行会提示已加密。
+- **HTTPS 证书校验默认开启**：`DrcomClient` 默认使用系统 CA 校验证书和主机名（2026-12 实测 `yc.gxnu.edu.cn` 可通过校验），并新增 `tls_verify`、`ca_file` 配置项；仅在显式关闭时降级。
+- **错误信息脱敏**：登录/注销错误中的密码原文、URL 编码形式及 `upass=` 查询串在返回前替换为 `***`。
+
+### 可靠性
+- **限流冷却跨进程持久化**：`RateLimiter` 将时间戳（不含账号密码）写入 `.gxnu-net.state`，程序重启或 `--once` 单次调用不会绕过已有冷却；`penalize()` 改为精确冷却时长，不再叠加最小间隔。
+- **统一重连状态机**：`Watchdog.check_and_recover()` 返回结构化结果，CLI 守护与托盘共用同一套“检测 → 连续离线确认 → 限流 → 登录”逻辑，托盘不再直接读写 `_miss` 等私有字段。
+- **单实例保护重写**：用 Windows 命名互斥量（`single_instance.py`）替换原有的进程枚举 + 启动时间猜测，去掉 `psutil` 依赖，进程崩溃后锁自动释放。
+- **修复打包版开机自启路径**：PyInstaller frozen 模式下使用 `sys.executable` 自身路径，不再错误指向临时解压目录 `_MEIPASS`；并修正命令行引号拼接。
+- **`--tray` 尊重 `-c/--config`**：自定义配置路径会传给托盘入口。
+
+### 配置与工程化
+- 合并两套重复的配置写入代码为 `config.save_config()`，原子写入并保留所有字段（修复配置窗口漏写 `recheck_delay` 的问题）。
+- 配置模板新增 `tls_verify`、`ca_file` 说明；README、架构文档和协议文档同步更新。
+- 新增 17 项离线单元测试（`tests/test_upgrade.py`），覆盖 DPAPI 往返/篡改、配置加密读写与旧配置兼容（含 UTF-8 BOM）、限流持久化、Watchdog 状态机、TLS 默认值、脱敏、单实例互斥量和自启路径。
+- 新增 MIT `LICENSE`、`CHANGELOG.md` 和 `.github/workflows/release.yml`（推送 `v*` 标签自动测试、构建 Windows exe、生成 SHA256 并发布 Release）。
+
+### 验证说明
+- 本机实际运行：`python tests/test_smoke.py` 41 项通过；把 `pywin32`、`Pillow` 装到临时目录后，`python -m unittest discover -s tests -p "test_*.py" -v` 共 24 项全部通过（含 7 项真实托盘消息循环测试）。
+- 已用 PyInstaller 成功构建 v1.1.0 Windows 单文件 `dist/gxnu-net.exe`（约 20.2 MB；v1.2.0 含 GUI 后约 51.5 MB）。
+- 未使用真实校园网账号进行登录测试；TLS 默认值只验证了 `yc.gxnu.edu.cn` 的证书可被系统 CA 校验，未验证登录接口返回。
