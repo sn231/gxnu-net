@@ -2,7 +2,7 @@
 
 广西师范大学校园网（Dr.COM）自动认证与掉线重连工具。支持 Fluent Design 图形界面、系统托盘、命令行和开机自启。
 
-当前版本 **v1.2.2** 修复重复启动、首次配置丢失、密码错误后的重试与状态展示问题，并缩减界面依赖。详见 [CHANGELOG.md](CHANGELOG.md)。
+当前版本 **v1.2.3** 修复隐藏后台启动后托盘“显示主窗口”无反应的问题，并保留单实例、配置保存和认证状态修复。详见 [CHANGELOG.md](CHANGELOG.md)。
 
 Windows 用户请下载 [最新发布](https://github.com/sn231/gxnu-net/releases/latest) 中的 **portable.zip**，完整解压后运行文件夹内的 `gxnu-net.exe`，保留 `gxnu-net-runtime` 目录。便携版无需每次解压运行库，适合日常使用和开机自启。EXE 必须和运行库目录放在一起，不能只复制其中的 EXE。
 

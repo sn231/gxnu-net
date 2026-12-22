@@ -20,6 +20,7 @@ user32.EnumWindows.argtypes = [Callback, wintypes.LPARAM]
 user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
 user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
 user32.IsIconic.argtypes = [wintypes.HWND]
+user32.IsWindowVisible.argtypes = [wintypes.HWND]
 user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
 
 
@@ -74,7 +75,7 @@ class Portal(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
 
-def check(executable, launches):
+def check(executable, launches, background=False):
     portal = ThreadingHTTPServer(("127.0.0.1", 0), Portal)
     portal.logins, portal.checks, portal.online = 0, 0, False
     threading.Thread(target=portal.serve_forever, daemon=True).start()
@@ -91,19 +92,31 @@ def check(executable, launches):
         info.dwFlags |= subprocess.STARTF_USESHOWWINDOW
         info.wShowWindow = 0
         start = time.perf_counter()
-        primary = subprocess.Popen(argv, startupinfo=info, creationflags=subprocess.CREATE_NO_WINDOW)
+        primary = subprocess.Popen(argv + (["--background"] if background else []),
+                                   startupinfo=info, creationflags=subprocess.CREATE_NO_WINDOW)
         duplicates = []
         try:
             windows = wait_for(lambda: owned_windows(primary))
             created = time.perf_counter() - start
             wait_for(lambda: portal.logins == 1)
-            user32.ShowWindow(windows[0], 6)
-            assert user32.IsIconic(windows[0])
-
             def launch_duplicate(_number):
                 child = subprocess.Popen(argv, startupinfo=info, creationflags=subprocess.CREATE_NO_WINDOW)
                 duplicates.append(child)
                 assert child.wait(timeout=25) == 0
+
+            if background:
+                assert not user32.IsWindowVisible(windows[0]), "Background mode unexpectedly shows a window"
+                launch_duplicate(0)
+                try:
+                    wait_for(lambda: any(user32.IsWindowVisible(h) for h in owned_windows(primary)), timeout=3)
+                except AssertionError:
+                    print(json.dumps({'owned_windows':[(int(h),bool(user32.IsWindowVisible(h)))
+                                                      for h in owned_windows(primary)],
+                                      'activation_logged':log.exists() and '已唤起现有主窗口' in log.read_text(encoding='utf-8')}),flush=True)
+                    raise
+                windows = owned_windows(primary)
+            user32.ShowWindow(windows[0], 6)
+            assert user32.IsIconic(windows[0])
 
             with concurrent.futures.ThreadPoolExecutor(max_workers=10) as pool:
                 list(pool.map(launch_duplicate, range(launches)))
@@ -119,6 +132,7 @@ def check(executable, launches):
             assert portal.logins == 1
             result = dict(executable=executable.name, window_created_seconds=round(created, 3),
                           duplicate_launches=launches, remaining_windows=1, login_requests=portal.logins,
+                          background_first_activation_visible=background,
                           checks_continue_after_password_error=True, existing_window_restored=True)
             print(json.dumps(result), flush=True)
         finally:
@@ -149,5 +163,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("executable", type=Path)
     parser.add_argument("--launches", type=int, default=100)
+    parser.add_argument("--background", action="store_true")
     args = parser.parse_args()
-    check(args.executable, args.launches)
+    check(args.executable, args.launches, args.background)

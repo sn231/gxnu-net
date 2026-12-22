@@ -1,6 +1,6 @@
 # Third-party components
 
-The v1.2.2 interface follows the PySide6 Fluent Design template selected by the user:
+The interface follows the PySide6 Fluent Design template selected by the user:
 https://github.com/Cheukfung/pyqt-fluent-widgets-template
 
 The application retains its own campus authentication code and settings. No template
@@ -19,5 +19,5 @@ demo authentication service or credentials are included.
 The combined application binary is distributed under GPLv3 in accordance with
 QFluentWidgets. Original gxnu-net source retains its MIT notice; GPLv3 terms govern
 redistribution of the combined application. Complete application source and build
-scripts are at https://github.com/sn231/gxnu-net/tree/v1.2.2, with upstream component
+scripts are at https://github.com/sn231/gxnu-net, with upstream component
 source available at the links above.

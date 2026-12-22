@@ -14,7 +14,7 @@ import webbrowser
 from dataclasses import replace
 from typing import Optional
 
-from PySide6.QtCore import Qt, QObject, QTimer, QUrl, Signal
+from PySide6.QtCore import Qt, QObject, QTimer, QUrl, Signal, Slot
 from PySide6.QtGui import QColor, QDesktopServices, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
@@ -930,11 +930,25 @@ class MainWindow(FluentWindow):
         if self._settings_host.page is not None:
             self._settings_host.page.refresh_from_settings()
 
+    @Slot()
     def show_and_raise(self) -> None:
-        self.showNormal()
+        if self.isMinimized():
+            self.showNormal()
+        else:
+            self.show()
+        self._show_native_window()
+        # Run again after the tray's context menu has closed and released focus.
+        QTimer.singleShot(0, self._show_native_window)
+
+    def _show_native_window(self) -> None:
+        from .window_activation import show_native_window
+        visible = show_native_window(int(self.winId()))
         self.raise_()
         self.activateWindow()
-        self.controller.log.debug("已唤起现有主窗口")
+        if visible:
+            self.controller.log.debug("已唤起现有主窗口")
+        else:
+            self.controller.log.error("主窗口未能显示：Qt 与 Windows 可见状态不一致")
 
     def _apply_template_surface(self) -> None:
         dark = isDarkTheme()
