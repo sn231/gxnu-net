@@ -39,6 +39,7 @@ class Settings:
     log_level: str = "INFO"
     max_bytes: int = 1024 * 1024
     backup_count: int = 3
+    theme: str = "auto"
     config_path: str = ""
     credential_error: str = ""
 
@@ -143,6 +144,11 @@ def load(path: str | None = None) -> Settings:
         st.max_bytes = _as_int(get("log", "max_bytes"), st.max_bytes, minimum=1024)
         st.backup_count = _as_int(get("log", "backup_count"), st.backup_count, minimum=0)
 
+    if cp.has_section("ui"):
+        theme = get("ui", "theme", st.theme).lower()
+        if theme in ("auto", "light", "dark"):
+            st.theme = theme
+
     st.config_path = resolved
     return st
 
@@ -193,6 +199,8 @@ def save_config(path: str, st: Settings, protect_password: bool = True) -> bool:
     cp["log"]["level"] = st.log_level
     cp["log"]["max_bytes"] = str(st.max_bytes)
     cp["log"]["backup_count"] = str(st.backup_count)
+
+    cp["ui"] = {"theme": st.theme if st.theme in ("auto", "light", "dark") else "auto"}
 
     directory = os.path.dirname(os.path.abspath(path))
     os.makedirs(directory, exist_ok=True)

@@ -55,3 +55,7 @@ level = INFO
 max_bytes = 1048576
 ; 保留的日志轮转文件个数
 backup_count = 3
+
+[ui]
+; 界面主题：auto（跟随系统）/ light / dark
+theme = auto

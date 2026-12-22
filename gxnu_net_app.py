@@ -20,7 +20,9 @@ else:
         sys.path.insert(0, here)
     os.chdir(here)
 
-from gxnu_net.tray import main  # noqa: E402
+from gxnu_net.cli import main  # noqa: E402
 
 if __name__ == "__main__":
-    sys.exit(main())
+    # 无参数双击 exe：打开 Fluent 主窗口并常驻托盘。
+    # 带参数时按 CLI 解析（--gui / --daemon / --status / --protect-password 等）。
+    sys.exit(main(sys.argv[1:] if len(sys.argv) > 1 else ["--gui"]))

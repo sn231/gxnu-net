@@ -41,6 +41,10 @@ hiddenimports = [
     "gxnu_net.setup_gui",
     "gxnu_net.secure_store",
     "gxnu_net.single_instance",
+    "gxnu_net.gui",
+    "qfluentwidgets",
+    "qframelesswindow",
+    "darkdetect",
 ]
 
 a = Analysis(
@@ -65,7 +69,6 @@ a = Analysis(
         "notebook",
         "PyQt5",
         "PySide2",
-        "PySide6",
     ],
     noarchive=False,
     optimize=1,

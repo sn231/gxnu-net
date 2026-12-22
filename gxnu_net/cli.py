@@ -319,7 +319,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--force", action="store_true", help="与 --login 配合，跳过在线确认直接登录")
     p.add_argument("--logout", action="store_true", help="下线")
     p.add_argument("--daemon", action="store_true", help="后台守护：持续检测并自动重连")
-    p.add_argument("--tray", action="store_true", help="系统托盘常驻（无窗口，需 pywin32）")
+    p.add_argument("--gui", action="store_true", help="启动 PySide6 + Fluent Widgets 图形界面")
+    p.add_argument("--tray", action="store_true", help="启动图形界面并常驻系统托盘（--gui 的兼容别名）")
     p.add_argument(
         "--protect-password",
         action="store_true",
@@ -353,6 +354,20 @@ def main(argv: Optional[list] = None) -> int:
         return cmd_autostart(args.autostart)
     if args.protect_password:
         return cmd_protect_password(st, args.config)
+
+    # 图形界面（--gui / 兼容旧参数 --tray）在 GUI 内自行加载配置并引导，
+    # 不走控制台 ensure_config，避免无控制台时卡在 input()。
+    if args.gui or args.tray:
+        try:
+            from .gui import main as gui_main
+        except ImportError as exc:
+            print(
+                "图形界面依赖未安装：请执行 pip install PySide6 PySide6-Fluent-Widgets\n"
+                f"详细信息：{exc}",
+                file=sys.stderr,
+            )
+            return 1
+        return gui_main(config_path=args.config)
 
     # --status 不需要账号密码
     needs_cred = not args.status

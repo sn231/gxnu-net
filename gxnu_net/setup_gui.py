@@ -1,159 +1,135 @@
-"""首次运行的图形化配置窗口（tkinter）。
-
-打包成 pythonw / PyInstaller --windowed 后没有控制台，
-命令行里的 input() 无法使用，因此用 tkinter 做一个简单的输入窗口。
-
-仅在配置缺失（或用户主动要求）时弹出。
-"""
+"""首次运行的图形化配置窗口（PySide6 + Fluent Widgets）。"""
 
 from __future__ import annotations
 
-import tkinter as tk
-from tkinter import messagebox, ttk
+import sys
 from typing import Optional
+
+from PySide6.QtWidgets import QApplication, QDialog, QFormLayout, QHBoxLayout, QLineEdit, QVBoxLayout
+
+from qfluentwidgets import (
+    BodyLabel,
+    CaptionLabel,
+    CheckBox,
+    ComboBox,
+    LineEdit,
+    PrimaryPushButton,
+    PushButton,
+    TitleLabel,
+)
 
 from .config import Settings, save_config
 from .drcom import ISP_CHOICES
 
-_ENTRY_WIDTH = 32
 
-
-class ConfigDialog:
-    """账号配置窗口。``show()`` 返回 True 表示用户已保存配置。"""
+class ConfigDialog(QDialog):
+    """账号配置对话框。``saved`` 为 True 表示用户已保存配置。"""
 
     def __init__(self, settings: Settings, config_path: str) -> None:
+        super().__init__()
         self.st = settings
         self.path = config_path
         self.saved = False
-        self.root: Optional[tk.Tk] = None
-        self._pwd_entry: Optional[ttk.Entry] = None
+        self.setWindowTitle("gxnu-net 校园网自动登录 — 首次配置")
+        self.setMinimumWidth(480)
+        self.setStyleSheet("QDialog { background-color: #f5f5f5; }")
 
-    # ------------------------------------------------------------------ #
-    def show(self) -> bool:
-        self.root = tk.Tk()
-        self.root.title("gxnu-net 校园网自动登录 — 首次配置")
-        self.root.resizable(False, False)
-        self.root.attributes("-topmost", True)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(24, 20, 24, 20)
+        layout.setSpacing(12)
+        layout.addWidget(TitleLabel("gxnu-net 首次配置", self))
+        layout.addWidget(CaptionLabel("填写校园网账号。密码会用 Windows DPAPI 加密保存。", self))
 
-        frame = ttk.Frame(self.root, padding=16)
-        frame.pack(fill=tk.BOTH, expand=True)
+        form = QFormLayout()
+        form.setHorizontalSpacing(16)
+        form.setVerticalSpacing(10)
+        self.user_edit = LineEdit(self)
+        self.user_edit.setPlaceholderText("学号 / 上网账号")
+        form.addRow(BodyLabel("学号", self), self.user_edit)
 
-        ttk.Label(
-            frame,
-            text="填写你的校园网账号（仅保存在本机）",
-            font=("Microsoft YaHei", 10, "bold"),
-        ).grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 12))
+        self.pwd_edit = LineEdit(self)
+        self.pwd_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self.pwd_edit.setPlaceholderText("校园网密码")
+        form.addRow(BodyLabel("密码", self), self.pwd_edit)
 
-        # --- 学号 ---
-        ttk.Label(frame, text="学号：").grid(row=1, column=0, sticky="e", pady=5)
-        self.user_var = tk.StringVar(value=self._current_username())
-        ttk.Entry(frame, textvariable=self.user_var, width=_ENTRY_WIDTH).grid(
-            row=1, column=1, sticky="w", pady=5
+        self.isp_combo = ComboBox(self)
+        for key, name in ISP_CHOICES.items():
+            self.isp_combo.addItem(f"{key} - {name}")
+        form.addRow(BodyLabel("运营商", self), self.isp_combo)
+        layout.addLayout(form)
+
+        self.show_pwd = CheckBox("显示密码", self)
+        self.show_pwd.toggled.connect(
+            lambda checked: self.pwd_edit.setEchoMode(
+                QLineEdit.EchoMode.Normal if checked else QLineEdit.EchoMode.Password
+            )
         )
+        layout.addWidget(self.show_pwd)
+        layout.addWidget(CaptionLabel("提示：密码结尾的点号等特殊字符请原样输入。", self))
 
-        # --- 密码 ---
-        ttk.Label(frame, text="密码：").grid(row=2, column=0, sticky="e", pady=5)
-        self.pwd_var = tk.StringVar()
-        self._pwd_entry = ttk.Entry(
-            frame, textvariable=self.pwd_var, show="*", width=_ENTRY_WIDTH
-        )
-        self._pwd_entry.grid(row=2, column=1, sticky="w", pady=5)
+        buttons = QHBoxLayout()
+        buttons.addStretch(1)
+        save_btn = PrimaryPushButton("保存并启动", self)
+        save_btn.clicked.connect(self._on_save)
+        cancel_btn = PushButton("取消", self)
+        cancel_btn.clicked.connect(self.reject)
+        buttons.addWidget(save_btn)
+        buttons.addWidget(cancel_btn)
+        layout.addLayout(buttons)
 
-        self.show_var = tk.BooleanVar(value=False)
-        ttk.Checkbutton(
-            frame, text="显示密码", variable=self.show_var, command=self._toggle_pwd
-        ).grid(row=3, column=1, sticky="w")
+        self._load_values()
 
-        # --- 运营商 ---
-        ttk.Label(frame, text="运营商：").grid(row=4, column=0, sticky="e", pady=5)
-        isp = self.st.isp if self.st.isp in ISP_CHOICES else "0"
-        self.isp_options = [f"{k} - {v}" for k, v in ISP_CHOICES.items()]
-        self.isp_var = tk.StringVar(value=f"{isp} - {ISP_CHOICES[isp]}")
-        ttk.Combobox(
-            frame,
-            textvariable=self.isp_var,
-            values=self.isp_options,
-            state="readonly",
-            width=_ENTRY_WIDTH - 3,
-        ).grid(row=4, column=1, sticky="w", pady=5)
-
-        ttk.Label(
-            frame,
-            text="提示：密码结尾的点号等特殊字符请原样输入\n密码会用 Windows DPAPI 加密保存，配置文件中不含明文。",
-            foreground="#888888",
-            font=("Microsoft YaHei", 8),
-        ).grid(row=5, column=0, columnspan=2, sticky="w", pady=(10, 0))
-
-        # --- 按钮 ---
-        btns = ttk.Frame(frame)
-        btns.grid(row=6, column=0, columnspan=2, pady=(16, 0))
-        ttk.Button(btns, text="保存并启动", command=self._on_save, width=14).pack(
-            side=tk.LEFT, padx=6
-        )
-        ttk.Button(btns, text="取消", command=self._on_cancel, width=10).pack(side=tk.LEFT)
-
-        self.root.protocol("WM_DELETE_WINDOW", self._on_cancel)
-        self._center()
-        self.root.mainloop()
-        return self.saved
-
-    # ------------------------------------------------------------------ #
-    def _center(self) -> None:
-        self.root.update_idletasks()
-        w = self.root.winfo_width()
-        h = self.root.winfo_height()
-        x = (self.root.winfo_screenwidth() // 2) - (w // 2)
-        y = (self.root.winfo_screenheight() // 2) - (h // 2)
-        self.root.geometry(f"+{max(0, x)}+{max(0, y)}")
-
-    def _toggle_pwd(self) -> None:
-        if self._pwd_entry is not None:
-            self._pwd_entry.configure(show="" if self.show_var.get() else "*")
-
-    def _current_username(self) -> str:
-        v = self.st.username
-        return "" if (not v) or v in ("你的学号", "your_id") else v
+    def _load_values(self) -> None:
+        self.user_edit.setText(self.st.username)
+        self.pwd_edit.setText(self.st.password)
+        keys = list(ISP_CHOICES)
+        self.isp_combo.setCurrentIndex(keys.index(self.st.isp) if self.st.isp in keys else 0)
 
     def _on_save(self) -> None:
-        user = self.user_var.get().strip()
-        pwd = self.pwd_var.get()
-        isp = self.isp_var.get().split(" - ")[0].strip()
-        if isp not in ISP_CHOICES:
-            isp = "0"
-
+        user = self.user_edit.text().strip()
+        pwd = self.pwd_edit.text()
+        keys = list(ISP_CHOICES)
+        isp = keys[self.isp_combo.currentIndex()] if 0 <= self.isp_combo.currentIndex() < len(keys) else "0"
         if not user:
-            messagebox.showwarning("缺少学号", "请填写学号", parent=self.root)
+            self._warn("缺少学号", "请填写学号")
             return
         if not pwd:
-            messagebox.showwarning("缺少密码", "请填写密码", parent=self.root)
+            self._warn("缺少密码", "请填写密码")
             return
-
         self.st.username = user
         self.st.password = pwd
         self.st.isp = isp
         try:
-            encrypted = save_config(self.path, self.st)
+            save_config(self.path, self.st)
         except Exception as exc:
-            messagebox.showerror("保存失败", f"无法写入配置文件：{exc}", parent=self.root)
+            self._warn("保存失败", f"无法写入配置文件：{exc}")
             return
-        if not encrypted:
-            messagebox.showwarning(
-                "密码未加密",
-                "当前系统无法使用 Windows DPAPI，密码将以明文写入配置文件，请注意保护。",
-                parent=self.root,
-            )
-
         self.saved = True
-        self.root.destroy()
+        self.accept()
 
-    def _on_cancel(self) -> None:
-        self.saved = False
-        if self.root is not None:
-            self.root.destroy()
+    def _warn(self, title: str, message: str) -> None:
+        from PySide6.QtWidgets import QMessageBox
+
+        QMessageBox.warning(self, title, message)
+
 
 def show_config_dialog(settings: Settings, config_path: str) -> bool:
-    """弹出配置窗口。无 GUI 环境（无显示器 / 无 tkinter）时返回 False。"""
+    """弹出配置窗口。无 GUI 环境时返回 False。"""
     try:
-        return ConfigDialog(settings, config_path).show()
+        app = QApplication.instance()
+        created = app is None
+        if app is None:
+            app = QApplication([sys.argv[0]])
+        try:
+            from .gui import apply_theme
+
+            apply_theme(settings.theme)
+        except Exception:
+            pass
+        dialog = ConfigDialog(settings, config_path)
+        result = dialog.exec()
+        if created:
+            app.quit()
+        return bool(result)
     except Exception:
         return False
