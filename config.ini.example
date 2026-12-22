@@ -1,6 +1,7 @@
 ; 广西师范大学（GXNU）校园网自动登录 - 配置模板
-; 使用说明：复制本文件为 config.ini，然后填入你的学号和密码。
-; config.ini 已在 .gitignore 中排除，不会被提交到 Git。
+; 使用说明：复制本文件为 gxnu-net.ini，然后填入你的学号和密码。
+; gxnu-net.ini 已在 .gitignore 中排除，不会被提交到 Git。
+; 旧版 config.ini 仍兼容读取（仅当文件包含 [account] 段时）。
 
 [account]
 ; 学号（校园网上网账号）

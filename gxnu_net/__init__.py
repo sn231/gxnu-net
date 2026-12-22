@@ -1,6 +1,6 @@
 """广西师范大学校园网自动登录工具。"""
 
-__version__ = "1.2.0"
+__version__ = "1.2.1"
 
 from .drcom import DrcomClient, LoginResult  # noqa: F401
 

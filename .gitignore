@@ -1,5 +1,6 @@
 # Local credentials and runtime files
 config.ini
+gxnu-net.ini
 config.*.ini
 *.log
 *.log.*

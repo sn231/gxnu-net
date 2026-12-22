@@ -17,7 +17,7 @@ import sys
 from typing import Optional
 
 from . import __version__
-from .config import Settings, is_placeholder, load, save_config
+from .config import Settings, is_placeholder, load, save_config, user_config_path
 from .drcom import ISP_CHOICES, DrcomClient
 from .logging_setup import setup as setup_logging
 from .ratelimit import RateLimiter
@@ -41,7 +41,7 @@ def _prompt(question: str, secret: bool = False) -> str:
 def run_wizard(st: Settings, config_path: str) -> Settings:
     """首次运行时交互式采集账号信息。"""
     print(f"\n=== {APP} 首次配置 ===")
-    print("账号密码只保存在本机 config.ini，不会上传到任何地方。\n")
+    print("账号密码只保存在本机配置文件，不会上传到任何地方。\n")
 
     st.username = _prompt("学号（上网账号）: ")
     while not st.username:
@@ -72,15 +72,15 @@ def ensure_config(st: Settings, args) -> Settings:
     if not is_placeholder(st):
         return st
 
-    target = getattr(st, "config_path", None) or os.path.join(os.getcwd(), "config.ini")
-    # 模板文件不应该被覆盖，正式配置始终写 config.ini
+    target = getattr(st, "config_path", None) or user_config_path()
+    # 模板文件不应该被覆盖，正式配置写到新的 gxnu-net.ini（旧 config.ini 仍兼容）
     if os.path.basename(target).lower().endswith(".example"):
-        target = os.path.join(os.path.dirname(target), "config.ini")
+        target = os.path.join(os.path.dirname(target), "gxnu-net.ini")
 
     if not _interactive():
         print(
             f"错误：{target} 还没有填写账号密码。\n"
-            "请复制 config.ini.example 为 config.ini 并填入学号密码，"
+            "请复制 config.ini.example 为 gxnu-net.ini 并填入学号密码，"
             "或在终端中直接运行以进入配置向导。",
             file=sys.stderr,
         )
@@ -324,7 +324,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--protect-password",
         action="store_true",
-        help="把 config.ini 中的明文密码迁移为 Windows DPAPI 加密保存",
+        help="把配置文件中的明文密码迁移为 Windows DPAPI 加密保存",
     )
     p.add_argument(
         "--autostart",

@@ -16,7 +16,7 @@ from unittest.mock import patch
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from gxnu_net import autostart, single_instance
-from gxnu_net.config import Settings, load, save_config
+from gxnu_net.config import Settings, find_config, load, save_config, user_config_path
 from gxnu_net.drcom import DrcomClient, LoginResult
 from gxnu_net.ratelimit import RateLimiter
 from gxnu_net.secure_store import SecureStoreError, available, protect_text, unprotect_text
@@ -140,6 +140,33 @@ class RateLimiterTests(unittest.TestCase):
             text = Path(state).read_text(encoding="utf-8")
             self.assertNotIn("password", text)
             self.assertIn("history", text)
+
+
+class ConfigCollisionTests(unittest.TestCase):
+    def test_unrelated_config_ini_is_skipped(self):
+        """exe 同目录若恰好有别的程序的 config.ini，不应读取或覆盖它。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, "config.ini").write_text(
+                "[FirewallTrust]\n18=first\n18=duplicate\n",
+                encoding="utf-8",
+            )
+            self.assertIsNone(find_config(search_dirs=[tmp]))
+
+    def test_legacy_valid_config_still_found(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            legacy = Path(tmp, "config.ini")
+            legacy.write_text("[account]\nusername = 2099000001\npassword = oldpass\n", encoding="utf-8")
+            self.assertEqual(find_config(search_dirs=[tmp]), str(legacy))
+
+    def test_new_config_name_has_priority(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, "config.ini").write_text("[account]\nusername = old\n", encoding="utf-8")
+            new = Path(tmp, "gxnu-net.ini")
+            new.write_text("[account]\nusername = new\n", encoding="utf-8")
+            self.assertEqual(find_config(search_dirs=[tmp]), str(new))
+
+    def test_default_save_name_is_unique(self):
+        self.assertTrue(user_config_path().endswith("gxnu-net.ini"))
 
 
 class FakeClient:

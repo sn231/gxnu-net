@@ -11,7 +11,9 @@ from typing import List
 
 from .secure_store import SecureStoreError, protect_text, unprotect_text
 
-DEFAULT_CONFIG_NAMES = ("config.ini", "config.ini.example")
+# 新版本使用 gxnu-net.ini，避免与用户目录里其他程序的 config.ini 冲突；
+# 旧版 config.ini 仍兼容读取（仅当它确实包含 [account] 段时）。
+DEFAULT_CONFIG_NAMES = ("gxnu-net.ini", "config.ini", "config.ini.example")
 
 _HEADER = """; gxnu-net 配置 —— 由程序保存
 ; 本文件可能包含学号，请勿分享或提交到 Git。
@@ -55,6 +57,20 @@ class Settings:
         return os.path.join(os.path.dirname(os.path.abspath(self.config_path)), ".gxnu-net.state")
 
 
+def _looks_like_config(path: str) -> bool:
+    """快速判断一个 .ini 是否像 gxnu-net 的配置。
+
+    不能只看文件名：exe 被放在任意目录时，同目录可能恰好有别的程序的
+    config.ini（例如带 [FirewallTrust] 的文件）。缺少 [account] 段就跳过。
+    """
+    try:
+        with open(path, "r", encoding="utf-8-sig", errors="replace") as fh:
+            text = fh.read(65536)
+    except OSError:
+        return False
+    return any(line.strip() == "[account]" for line in text.splitlines())
+
+
 def find_config(explicit: str | None = None, search_dirs: List[str] | None = None) -> str | None:
     """定位配置文件。优先显式路径，其次脚本目录 / 上级目录 / 可执行文件旁。"""
     if explicit:
@@ -75,7 +91,7 @@ def find_config(explicit: str | None = None, search_dirs: List[str] | None = Non
     for d in dirs:
         for name in DEFAULT_CONFIG_NAMES:
             path = os.path.join(d, name)
-            if os.path.isfile(path):
+            if os.path.isfile(path) and _looks_like_config(path):
                 return path
     return None
 
@@ -86,9 +102,9 @@ def user_config_path() -> str:
     打包后必须放在 exe 旁边，否则用户找不到，且每次重启可能会丢。
     """
     if getattr(sys, "frozen", False):
-        return os.path.join(os.path.dirname(sys.executable), "config.ini")
+        return os.path.join(os.path.dirname(sys.executable), "gxnu-net.ini")
     here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    return os.path.join(here, "config.ini")
+    return os.path.join(here, "gxnu-net.ini")
 
 
 def load(path: str | None = None) -> Settings:

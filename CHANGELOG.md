@@ -1,5 +1,21 @@
 # 更新记录
 
+## v1.2.1 · 2026-12-22
+
+### 修复：误读 exe 同目录其他程序的 config.ini
+- 用户把 exe 放到含有其他软件 `config.ini` 的目录（例如 `D:\music`）时，旧逻辑会把该文件当成 gxnu-net 配置，读取 `[FirewallTrust]` 等无关段时抛出 `DuplicateOptionError` / `ValueError`，导致启动失败。
+- 新版本默认配置文件改为 `gxnu-net.ini`；`config.ini` 仅作为旧版兼容文件读取，且**必须包含 `[account]` 段**才会被采用。不会读取或覆盖同目录其他程序的 `config.ini`。
+- 新安装/首次配置保存到 `gxnu-net.ini`，旧用户已有的 `config.ini` 仍可继续使用。
+- 新增 4 项回归测试（忽略无关 config.ini、兼容旧配置、新文件名优先、默认保存名）。
+
+### 发布流程修复
+- Release 工作流在 Windows runner 上默认使用 cp1252 控制台，打印中文测试输出会 `UnicodeEncodeError`；工作流增加 `PYTHONUTF8=1` 与 `PYTHONIOENCODING=utf-8`，v1.2.1 的 tag 触发流程可正常构建并上传 exe/校验文件。
+
+### 验证
+- `python tests/test_smoke.py`：41 项通过
+- `unittest`：31 项通过（含新增 4 项配置冲突回归测试）
+- 模拟 `D:\music` 场景：同目录放入带重复 `[FirewallTrust]` 选项的 `config.ini` 后，程序跳过该文件并正常进入配置流程。
+
 ## v1.2.0 · 2026-12-22
 
 ### 图形界面重写（PySide6 + Fluent Widgets）

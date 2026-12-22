@@ -2,7 +2,7 @@
 
 广西师范大学校园网（Dr.COM）自动认证与掉线重连工具。使用 Python 实现，支持 PySide6 + Fluent Widgets 图形界面、系统托盘、命令行和开机自启。
 
-> 当前本地升级版 **v1.2.0**：在 v1.1.0 的安全与可靠性升级之上，界面整体重写为 **PySide6 + Fluent Widgets**（首页 / 账号 / 设置三页 + 系统托盘），并修复打包版 exe 忽略命令行参数的问题。详见 [CHANGELOG.md](CHANGELOG.md)。
+> 当前本地升级版 **v1.2.1**：在 v1.1.0 的安全与可靠性升级之上，界面整体重写为 **PySide6 + Fluent Widgets**（首页 / 账号 / 设置三页 + 系统托盘），并修复打包版 exe 忽略命令行参数、Release 构建编码和配置文件冲突问题。详见 [CHANGELOG.md](CHANGELOG.md)。
 
 ## 使用方法
 
@@ -13,7 +13,7 @@ python -m pip install -r requirements.txt
 python -m gxnu_net --gui
 ```
 
-`--tray` 仍可用，是 `--gui` 的兼容别名（启动图形界面并常驻托盘）。也可以双击 `start.bat`。首次运行时主窗口会引导到「账号」页填写校园网账号、密码和运营商，程序会将配置保存到本机 `config.ini`。配置模板见 `config.ini.example`。
+`--tray` 仍可用，是 `--gui` 的兼容别名（启动图形界面并常驻托盘）。也可以双击 `start.bat`。首次运行时主窗口会引导到「账号」页填写校园网账号、密码和运营商，程序会将配置保存到本机 `gxnu-net.ini`（旧版 `config.ini` 仍兼容读取）。配置模板见 `config.ini.example`。
 
 > 依赖说明：图形界面使用 PySide6；与 PySide6 配套的 Fluent Widgets 包是 **`PySide6-Fluent-Widgets`**（导入名仍是 `qfluentwidgets`，API 与 `PyQt-Fluent-Widgets` 一致）。`PyQt-Fluent-Widgets` 依赖 PyQt5，不能与 PySide6 混用。
 
@@ -103,7 +103,7 @@ flowchart TD
 | 步骤 | 对应源码 | 如何实现 |
 | --- | --- | --- |
 | 启动与选模式 | `cli.py`、`gxnu_net_app.py` | 选择命令行、守护或托盘模式；打包运行时定位 exe 目录 |
-| 获取用户配置 | `config.py`、`setup_gui.py` | 读取 `config.ini`；首次运行用窗口收集账号、密码和运营商 |
+| 获取用户配置 | `config.py`、`setup_gui.py` | 读取 `gxnu-net.ini`（兼容旧 `config.ini`）；首次运行用窗口收集账号、密码和运营商 |
 | 构造并发送请求 | `drcom.py` | URL 编码参数，直连认证接口，解析 JSONP，解释网关错误 |
 | 判断掉线 | `watchdog.py` | 优先问网关；状态不可判定时才探测备用外网地址；累计离线次数 |
 | 自动重连 | `watchdog.py`、`ratelimit.py` | 达到阈值后检查登录频率和冷却，再提交认证；成功后清零计数 |
@@ -125,7 +125,7 @@ flowchart TD
 ## 隐私与安全
 
 - 本仓库仅包含源码、虚构测试数据和配置模板。真实账号配置、日志、原始压缩包和打包程序不入库。
-- 通过向导、托盘或 `--protect-password` 保存时，密码使用 Windows DPAPI（`CryptProtectData`）加密，`config.ini` 只保存 `password_dpapi` 密文；换 Windows 用户或换电脑后无法解密，需要重新填写密码。旧版明文 `config.ini` 仍可直接读取，方便升级。
+- 通过向导、托盘或 `--protect-password` 保存时，密码使用 Windows DPAPI（`CryptProtectData`）加密，`gxnu-net.ini` 只保存 `password_dpapi` 密文；换 Windows 用户或换电脑后无法解密，需要重新填写密码。旧版明文 `config.ini` 仍可直接读取，方便升级。新文件名也避免了与 exe 同目录其他程序的 `config.ini` 冲突（v1.2.1 修复）。
 - 默认开启 HTTPS 证书与主机名校验（2026-12 实测 `yc.gxnu.edu.cn` 可通过系统 CA 校验）。如学校使用自签证书，可在 `[network]` 用 `ca_file` 指定学校 CA；只有在确有必要时才设 `tls_verify = false`，此时连接仍加密但不再校验证书，存在中间人风险。
 - 认证时账号密码会发送给校园网门户，登录接口使用 GET 参数，异常信息中的密码原文、URL 编码和 `upass=` 查询参数会被脱敏后再显示/记录。
 - 门户响应和异常信息可能含账号、IP 或请求信息，分享日志前需要脱敏。
@@ -141,7 +141,7 @@ python -m pytest tests -q
 python -m PyInstaller gxnu_net.spec
 ```
 
-测试使用虚构账号和密码，不进行真实校园网认证。`tests/test_gui.py` 在没有安装 PySide6 时会自动跳过；在 headless/CI 环境可用 `QT_QPA_PLATFORM=offscreen` 运行。打包产物位于 `dist/`。推送 `v*` 标签后，`.github/workflows/release.yml` 会自动跑测试、构建 Windows exe 并发布 Release。发布时只复制程序、配置模板和使用说明，不要复制本机 `config.ini`、日志或 `.gxnu-net.state`。
+测试使用虚构账号和密码，不进行真实校园网认证。`tests/test_gui.py` 在没有安装 PySide6 时会自动跳过；在 headless/CI 环境可用 `QT_QPA_PLATFORM=offscreen` 运行。打包产物位于 `dist/`。推送 `v*` 标签后，`.github/workflows/release.yml` 会自动跑测试、构建 Windows exe 并发布 Release。发布时只复制程序、配置模板和使用说明，不要复制本机 `gxnu-net.ini` / `config.ini`、日志或 `.gxnu-net.state`。
 
 ## 目录结构
 
